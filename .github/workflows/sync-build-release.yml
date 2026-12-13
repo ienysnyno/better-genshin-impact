@@ -75,7 +75,7 @@ jobs:
         working-directory: src
         shell: pwsh
         run: |
-          git apply --ignore-space-at-eol --whitespace=nowarn --verbose ..\patch.patch
+          git apply --ignore-whitespace --whitespace=nowarn --verbose ..\patch.patch
           $hit = Select-String -Path "BetterGenshinImpact/GameTask/AutoFight/Model/Avatar.cs" -Pattern "自定义走A" -SimpleMatch
           if (-not $hit) { throw "patch not found in Avatar.cs" }
 
@@ -116,9 +116,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.up.outputs.tag }}"
-          $notes = "自动构建：上游 kaedelcb/better-genshin-impact 的 $tag，叠加 patches/arlecchino-walkcancel.patch。版本号与上游一致。"
-          gh release create $tag out/BetterGI.exe out/Avatar.cs `
-            --repo ${{ github.repository }} `
-            --target ${{ github.event.repository.default_branch }} `
-            --title $tag `
-            --notes $notes
+          $notes = "自动构建：上游 kaedelcb/better-genshin-impact 的 $tag，叠加 patches/arlecchino
