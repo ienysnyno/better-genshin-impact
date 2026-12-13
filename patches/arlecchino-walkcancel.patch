@@ -1,0 +1,91 @@
+--- a/BetterGenshinImpact/GameTask/AutoFight/Model/Avatar.cs
++++ b/BetterGenshinImpact/GameTask/AutoFight/Model/Avatar.cs
+@@ -800,8 +800,6 @@
+ 
+     private void AttackCore(int ms, CancellationToken? pickupStop)
+ {
+-    var lastChargeTime = DateTime.UtcNow;
+-
+     while (ms >= 0)
+     {
+         pickupStop?.ThrowIfCancellationRequested();
+@@ -816,62 +814,37 @@
+             {
+                 return;
+             }
++
++            var iterStart = DateTime.UtcNow;
+             using var region1 = CaptureToRectArea();
+-            // 保命 Q 必须先于闪 A、补 E 和收契，确认状态保存在 Avatar 上，跨短普攻段延续。
++            // 保命 Q 必须先于走A、补 E 和收契，确认状态保存在 Avatar 上，跨短普攻段延续。
+             if (TryArlecchinoAutoBurst(region1) || ArlecchinoCombatStopped)
+             {
+                 return;
+             }
+ 
+-            // 每隔5秒执行一次 Charge(350)
+-            if ((DateTime.UtcNow - lastChargeTime).TotalMilliseconds >= 1080)
++            // 自定义走A：点按 → 0.3s → W 保持 0.13s 取消后摇 → 0.05s
++            InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyDown);
++            Sleep(10);
++            InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyUp);
++            Sleep(300);
++            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
++            Sleep(130);
++            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
++            Sleep(50);
++
++            if (Ct is { IsCancellationRequested: true } || AutoFightTask.FightEndTotoly)
+             {
+-                // Logger.LogWarning("闪A");
+-                InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyDown);
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyDown);
+-                InputHub.Foreground.SimulateAction(GIActions.MoveBackward,KeyType.KeyDown);
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyUp);
+-                Sleep(35); // 冲刺不能被cts取消
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                Sleep(20); // 冲刺不能被cts取消
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                Sleep(15); // 冲刺不能被cts取消
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyUp);
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                InputHub.Foreground.SimulateAction(GIActions.MoveBackward,KeyType.KeyUp);
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                InputHub.Foreground.SimulateAction(GIActions.MoveForward);
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                if (Ct is { IsCancellationRequested: true } || AutoFightTask.FightEndTotoly)
+-                {
+-                    return;
+-                }
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-                lastChargeTime = DateTime.UtcNow; // 重置计时
+                 return;
+             }
+-            else
+-            {
+-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-            }
+-            
++
+             if (TryCollectArlecchinoBond("特化检测") || ArlecchinoCombatStopped)
+             {
+                 return;
+             }
+ 
+-            InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+-            Sleep(100, Ct);
+-            
+-            
+-            if (Ct is { IsCancellationRequested: true } || AutoFightTask.FightEndTotoly)
+-            {
+-                return;
+-            }
+-            
+-            ms -= 50;
+-            Sleep(50, Ct);
++            // 按真实耗时记账，避免 attack(秒) 严重超时
++            ms -= (int)(DateTime.UtcNow - iterStart).TotalMilliseconds;
+         }
+         else
+         {
