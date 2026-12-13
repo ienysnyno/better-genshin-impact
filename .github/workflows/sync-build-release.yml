@@ -1,0 +1,114 @@
+name: sync-build-release
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-build-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Resolve latest upstream release
+        id: up
+        shell: pwsh
+        run: |
+          $headers = @{ "User-Agent" = "bgi-custom-build" }
+          $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/kaedelcb/better-genshin-impact/releases?per_page=1" -Headers $headers
+          if (-not $rels -or @($rels).Count -eq 0) { throw "upstream has no release" }
+          $tag = @($rels)[0].tag_name
+          Write-Host "upstream tag = $tag"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Skip when release already exists
+        id: gate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.up.outputs.tag }}"
+          gh release view $tag --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag already exists, skip"
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Checkout upstream tag
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: kaedelcb/better-genshin-impact
+          ref: ${{ steps.up.outputs.tag }}
+          path: src
+          fetch-depth: 1
+
+      - name: Fetch patch from this fork
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $branch = "${{ github.event.repository.default_branch }}"
+          $url = "https://raw.githubusercontent.com/${{ github.repository }}/$branch/patches/arlecchino-walkcancel.patch"
+          Invoke-WebRequest -Uri $url -OutFile patch.patch
+
+      - name: Apply patch
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: src
+        shell: pwsh
+        run: |
+          git apply --ignore-space-at-eol --whitespace=nowarn --verbose ..\patch.patch
+          $hit = Select-String -Path "BetterGenshinImpact/GameTask/AutoFight/Model/Avatar.cs" -Pattern "自定义走A" -SimpleMatch
+          if (-not $hit) { throw "patch not found in Avatar.cs" }
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: src
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.up.outputs.tag }}"
+          dotnet publish BetterGenshinImpact/BetterGenshinImpact.csproj `
+            -c Release `
+            -p:PublishProfile=FolderProfile `
+            -p:DeployToBgiTools=false `
+            -p:Version=$tag
+
+      - name: Stage assets and verify version
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.up.outputs.tag }}"
+          $publish = "src/BetterGenshinImpact/bin/x64/Release/net8.0-windows10.0.22621.0/publish/win-x64"
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+          Copy-Item "$publish/BetterGI.exe" out/BetterGI.exe
+          Copy-Item "src/BetterGenshinImpact/GameTask/AutoFight/Model/Avatar.cs" out/Avatar.cs
+          $v = (Get-Item "out/BetterGI.exe").VersionInfo.ProductVersion
+          Write-Host "built ProductVersion = $v"
+          if ($v -ne $tag) { throw "version mismatch: $v != $tag" }
+
+      - name: Create release
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.up.outputs.tag }}"
+          $notes = "自动构建：上游 kaedelcb/better-genshin-impact 的 $tag，叠加 patches/arlecchino-walkcancel.patch。版本号与上游一致。"
+          gh release create $tag out/BetterGI.exe out/Avatar.cs `
+            --repo ${{ github.repository }} `
+            --target ${{ github.event.repository.default_branch }} `
+            --title $tag `
+            --notes $notes
