@@ -35,8 +35,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.up.outputs.tag }}"
-          gh release view $tag --repo ${{ github.repository }} *> $null
-          $exists = ($LASTEXITCODE -eq 0)
+          $candidates = @($tag, ($tag -replace '\+', '-')) | Select-Object -Unique
+          $exists = $false
+          foreach ($t in $candidates) {
+            gh release view $t --repo ${{ github.repository }} *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true; break }
+          }
           $LASTEXITCODE = 0
           "skip=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           exit 0
@@ -116,4 +120,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.up.outputs.tag }}"
-          $notes = "自动构建：上游 kaedelcb/better-genshin-impact 的 $tag，叠加 patches/arlecchino
+          $repo = "${{ github.repository }}"
+          $branch = "${{ github.event.repository.default_branch }}"
+          $notes = "自动构建：上游 kaedelcb/better-genshin-impact 的 $tag，叠加 patches/arlecchino-walkcancel.patch。版本号与上游一致。"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            "User-Agent"  = "bgi-custom-build"
+            Accept        = "application/vnd.github+json"
+          }
+
+          function New-Release([string]$name) {
+            $body = @{
+              tag_name         = $name
+              target_commitish = $branch
+              name             = $tag
+              body             = $notes
+              draft            = $false
+              prerelease       = $false
+            } | ConvertTo-Json
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$repo/releases" -Headers $headers -Body $body -ContentType "application/json"
+          }
+
+          $releaseTag = $tag
+          try {
+            $null = New-Release $tag
+            Write-Host "release created with tag: $tag"
+          } catch {
+            Write-Host "create with '$tag' failed: $($_.ErrorDetails.Message)"
+            $releaseTag = $tag -replace '\+', '-'
+            Write-Host "retry with sanitized tag: $releaseTag"
+            $null = New-Release $releaseTag
+            Write-Host "release created with sanitized tag: $releaseTag"
+          }
+
+          gh release upload $releaseTag out/BetterGI.exe out/Avatar.cs --repo $repo --clobber
+          Write-Host "assets uploaded to $releaseTag"
