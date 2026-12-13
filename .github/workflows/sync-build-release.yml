@@ -36,12 +36,10 @@ jobs:
         run: |
           $tag = "${{ steps.up.outputs.tag }}"
           gh release view $tag --repo ${{ github.repository }} *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "release $tag already exists, skip"
-            "skip=true" >> $env:GITHUB_OUTPUT
-          } else {
-            "skip=false" >> $env:GITHUB_OUTPUT
-          }
+          $exists = ($LASTEXITCODE -eq 0)
+          $LASTEXITCODE = 0
+          "skip=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          exit 0
 
       - name: Checkout upstream tag
         if: steps.gate.outputs.skip != 'true'
