@@ -41,6 +41,18 @@ jobs:
           "skip=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           exit 0
 
+      - name: Enable long paths
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          try {
+            New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force -ErrorAction Stop | Out-Null
+          } catch {
+            Write-Host "registry long paths not set: $_"
+          }
+          Write-Host "long paths enabled"
+
       - name: Checkout upstream tag
         if: steps.gate.outputs.skip != 'true'
         uses: actions/checkout@v4
