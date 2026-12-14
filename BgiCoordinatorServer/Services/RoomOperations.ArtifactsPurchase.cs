@@ -100,16 +100,16 @@ public sealed partial class RoomOperations
     }
 
     private PurchaseRoomRuntime NewPurchaseRuntime(string group, string[] uids, string[] mains, string[] holders,
-        PurchaseRoomSettings settings, PurchaseRoomRuntime? previous = null, bool preserveSettlements = true)
+        PurchaseRoomSettings settings, PurchaseRoomRuntime? previous = null, bool preserveBatchCompleted = true)
     {
         var runtime = new PurchaseRoomRuntime(new ArtifactsGroupPurchaseState(uids, mains, holders, PurchaseWaits(settings)));
         if (previous != null)
         {
             runtime.Generations = new(previous.Generations, StringComparer.Ordinal);
-            if (preserveSettlements)
-                // 结清后的本机动作可能还未消费，不能因明确补跑或角色编辑丢掉其他成员的独立收尾。
-                foreach (var (uid, instructions) in previous.Instructions)
-                    runtime.Instructions[uid] = instructions.Where(i => i.Kind is "CompletionAction" or "BatchCompleted").ToList();
+            // 自动开批只略过旧批展示通知，未确认的个人收尾沿用原指令和原批次。
+            foreach (var (uid, instructions) in previous.Instructions)
+                runtime.Instructions[uid] = instructions.Where(i => i.Kind == "CompletionAction"
+                    || preserveBatchCompleted && i.Kind == "BatchCompleted").ToList();
         }
         _purchaseRooms[group] = runtime;
         return runtime;
@@ -174,18 +174,29 @@ public sealed partial class RoomOperations
             if (runtime.Instructions.TryGetValue(uid, out var pending))
                 pending.RemoveAll(i => acknowledged.Contains(i.Id, StringComparer.Ordinal));
             var previousGeneration = runtime.Generations.GetValueOrDefault(uid);
+            var resetMain = runtime.State.AwaitingRegistrationAfterReset(uid);
+            var online = request.OnlineReady && request.OnlineGeneration > 0;
+            // 助手先同步团购，再正式登记上线。重置后只在当前连接收到新的上线事件后接回，
+            // 首次预同步、旧代次或单独一帧心跳都不改变原报名代次。
+            if (resetMain)
+                online = online && request.OnlineGeneration > previousGeneration
+                    && player.OnlineEventGeneration == request.OnlineGeneration && RoomManager.HasLiveOnlineIntent(player, now)
+                    && _roomManager.HasOnlineReceipt(group, ctx.ConnectionId, request.OnlineGeneration);
+            else if (request.OnlineGeneration < previousGeneration && runtime.State.RejoinedAfterReset(uid))
+                online = false; // 迟到的旧上线不能把代次改回去，否则紧随其后的旧撤回会取消新报名。
             if (runtime.State.IsTerminal && TryPurchaseRoles(registration.Uids, settings, out var mains, out var holders)
-                && mains.Contains(uid, StringComparer.Ordinal) && request.OnlineReady
-                && request.OnlineGeneration > 0 && request.OnlineGeneration != previousGeneration)
+                && mains.Contains(uid, StringComparer.Ordinal) && online && request.OnlineGeneration != previousGeneration)
             {
                 // 一个新的明确自动上线请求建立新批，沿用原四主范围和小号有效意图恢复路径。
-                runtime = NewPurchaseRuntime(group, registration.Uids, mains, holders, settings, runtime, preserveSettlements: false);
-                foreach (var holder in holders.Where(h => players.Any(p => p.PlayerUid == h && p.Online && p.OnlineReady)))
+                runtime = NewPurchaseRuntime(group, registration.Uids, mains, holders, settings, runtime, preserveBatchCompleted: false);
+                // 仍在收尾的小号会在确认原指令后自动重新报名，不能提前使用旧上线状态占位。
+                foreach (var holder in holders.Where(h => !HasPurchaseInstruction(runtime, h, "CompletionAction")
+                    && players.Any(p => p.PlayerUid == h && p.Online && p.OnlineReady)))
                     ApplyPurchaseActions(group, runtime, runtime.State.Register(holder, ArtifactsGroupPurchaseWholesale.Unknown, now), players);
             }
             var manualPending = HasPurchaseInstruction(runtime, uid, "ManualOnline");
             // 旧上线意图的 false 回执不能撤销尚未被目标消费的新手工请求；用户实际停止仍走原撤回入口。
-            if (!request.OnlineReady && request.OnlineGeneration > 0 && request.OnlineGeneration == previousGeneration && !manualPending)
+            if (!resetMain && !request.OnlineReady && request.OnlineGeneration > 0 && request.OnlineGeneration == previousGeneration && !manualPending)
             {
                 _roomManager.DisarmOnlineEvents(group, [uid]);
                 var registered = runtime.State.Snapshot();
@@ -203,7 +214,7 @@ public sealed partial class RoomOperations
                     && m.Phase == MainPhase.Waiting && !m.Registered);
                 var holderRegistration = snapshot.Holders.Any(h => h.Uid == uid && !h.Registered && !h.Withdrawn);
                 // 手工通知必须经目标本机建立/沿用上线意图后才登记；新批的占位小号也不能拿未消费的旧结清动作冒充准备完成。
-                if (request.OnlineReady && request.OnlineGeneration > 0 && !HasPurchaseInstruction(runtime, uid, "CompletionAction")
+                if (online && !HasPurchaseInstruction(runtime, uid, "CompletionAction")
                     && (!manualRegistration || !manualPending)
                     && (request.OnlineGeneration != previousGeneration || manualRegistration || holderRegistration))
                 {
@@ -319,6 +330,23 @@ public sealed partial class RoomOperations
             }
         }
         return false;
+    }
+
+    // 与普通重置共用 _batchGate 和已经核实的目标。清理旧等待指令，不触碰正在执行的轮次及个人收尾。
+    private void ResetPurchaseWaitingMains(string group, IReadOnlyCollection<string> targets)
+    {
+        if (GetPurchaseRuntime(group) is not { State.Started: true } runtime) return;
+        var players = _roomManager.GetControlRoomPlayers(group);
+        var actions = runtime.State.ResetWaitingMains(targets);
+        foreach (var uid in targets.Where(runtime.State.AwaitingRegistrationAfterReset))
+        {
+            if (runtime.Instructions.TryGetValue(uid, out var pending))
+                pending.RemoveAll(i => i.Kind is "WaitingTask" or "ManualOnline");
+            var lastOnline = players.FirstOrDefault(p => p.PlayerUid == uid && p.Online)?.OnlineEventGeneration ?? 0;
+            runtime.Generations[uid] = Math.Max(runtime.Generations.GetValueOrDefault(uid), lastOnline);
+        }
+        ApplyPurchaseActions(group, runtime, actions, players);
+        PersistPurchaseRoom(group, runtime);
     }
 
     private void StopPurchaseTargets(string group, IEnumerable<string> targets)
@@ -460,7 +488,8 @@ public sealed partial class RoomOperations
             }
             else if (action.Kind == ActionKind.StartWaitingTask)
                 AddPurchaseInstruction(runtime, action.Uid, "WaitingTask", action.RoundId);
-            else if (action.Kind == ActionKind.CompletionAction)
+            // 连续全 B 等未开轮批次中，尚未重新报名的小号只需消费原来的个人收尾。
+            else if (action.Kind == ActionKind.CompletionAction && !HasPurchaseInstruction(runtime, action.Uid, "CompletionAction"))
                 AddPurchaseInstruction(runtime, action.Uid, "CompletionAction",
                     action.RoundId.Length == 0 ? action.BatchId : action.RoundId, reason: action.Reason,
                     runCompletionAction: action.RunCompletionAction);

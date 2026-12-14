@@ -72,6 +72,7 @@ public sealed class OnlineIntentLifecycle
     // 本会话已见过的最高 BGI generation。BGI 重启/状态快照短暂回到 0 时，
     // 不能把已完成的旧 generation 降级成“新边沿”，否则同一轮会再次收到 AllReady。
     private int _highestSeenOnlineGeneration;
+    private int _resetPurchaseGeneration;
     private int _lastProcessedAllReadyGeneration;
     private int _armedIntentGeneration;
     private string? _activeCoordinatedBatchId;
@@ -243,6 +244,12 @@ public sealed class OnlineIntentLifecycle
                 {
                     // 意图被接受：置 Armed（命令模式）并清零 AllReady 执行守卫的旧轮次残留，
                     // 避免历史高 gen 压住本轮（守卫只应防同一轮重复执行，不应跨轮压制新轮）
+                    // 原始 BGI 序号已在上面去重。重置前的直接上线可能用过同号，仅替换本次房间登记号。
+                    if (_resetPurchaseGeneration > 0 && gen <= _resetPurchaseGeneration)
+                    {
+                        gen = ++_localOnlineGeneration;
+                        PersistLocalGenerationLocked(gen);
+                    }
                     transitionLog = TransitionLocked(OnlineIntentState.Armed, $"边沿上线意图 generation={gen}");
                     _roomChainOrigin = null;
                     _armedIntentGeneration = gen;
@@ -408,6 +415,19 @@ public sealed class OnlineIntentLifecycle
         ClearCurrentOnline("状态重置", suppressScheduledOnline: false);
     }
 
+    internal void NotePurchaseMainReset(int previousGeneration)
+    {
+        lock (_gate)
+        {
+            if (_state != OnlineIntentState.Idle || previousGeneration <= 0) return;
+            // 物理重置读到的 BGI 基线只用于识别旧快照，不是一次新的报名。
+            if (_lastOnlineGeneration is > 0 and < int.MaxValue)
+                _highestSeenOnlineGeneration = Math.Max(_highestSeenOnlineGeneration, _lastOnlineGeneration);
+            _localOnlineGeneration = Math.Max(_localOnlineGeneration, previousGeneration);
+            _resetPurchaseGeneration = previousGeneration;
+        }
+    }
+
     /// <summary>服务端因超时自动清除了当前武装中的上线意图：仅当本地仍处于同一 generation 的 Armed 状态时同步归零。</summary>
     public bool OnServerOnlineExpired(int expiredGeneration)
         => RevokeArmedIntent(expiredGeneration, $"服务端上线意图超时过期 generation={expiredGeneration}");
@@ -436,7 +456,7 @@ public sealed class OnlineIntentLifecycle
     }
 
     // 团购跨进程恢复只恢复自己已保存的、未撤回的上线代次；保活仍使用原上报路径。
-    internal void RestoreArtifactsPurchaseIntent(int generation)
+    internal void RestoreArtifactsPurchaseIntent(int generation, OrchestrationOrigin? confirmedDirect = null)
     {
         string? transition = null;
         lock (_gate)
@@ -444,7 +464,8 @@ public sealed class OnlineIntentLifecycle
             if (generation <= 0 || _state != OnlineIntentState.Idle || _activeCoordinatedBatchId is not null) return;
             _armedIntentGeneration = generation;
             _localOnlineGeneration = Math.Max(_localOnlineGeneration, generation);
-            _pendingOnlineReportGen = generation;
+            _orchestrationOrigin = confirmedDirect;
+            _pendingOnlineReportGen = confirmedDirect == null ? generation : 0;
             _onlineMode = "command";
             transition = TransitionLocked(OnlineIntentState.Armed, $"接续团购上线 generation={generation}");
         }
@@ -581,6 +602,7 @@ public sealed class OnlineIntentLifecycle
     /// <summary>锁内状态跃迁：Idle 时顺带复位模式为 none；返回待打日志（锁外触发）。</summary>
     private string? TransitionLocked(OnlineIntentState next, string reason)
     {
+        _resetPurchaseGeneration = 0;
         if (next == OnlineIntentState.Idle) { _orchestrationOrigin = null; _roomChainOrigin = null; }
         if (_state == next) return null;
         var message = $"[上线意图] {HoeingLogText.Intent(_state)} → {HoeingLogText.Intent(next)}（{HoeingLogText.Message(reason, diagnostic: true)}）";
