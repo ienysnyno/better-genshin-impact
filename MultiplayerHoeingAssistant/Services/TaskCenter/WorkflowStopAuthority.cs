@@ -8,7 +8,13 @@ using MultiplayerHoeingAssistant.Models;
 
 namespace MultiplayerHoeingAssistant.Services;
 
-internal sealed record ManualStopFence(string Epoch, long Version, long? LastManualStopTimestamp, long Frequency);
+internal sealed record ManualStopFence(string Epoch, long Version, long? LastManualStopTimestamp, long Frequency)
+{
+    internal long? PreviousPurchaseStopTimestamp { get; init; }
+    // 老端无此字段仍按原契约；新版明确无法读到持久记录时不能把未知当成无停止。
+    internal bool PreviousStopHistoryKnown { get; init; } = true;
+    internal long? PurchaseStopTimestamp => LastManualStopTimestamp ?? PreviousPurchaseStopTimestamp;
+}
 internal sealed class StopAuthorityUnknownException(string message) : Exception(message);
 
 internal static class WorkflowStopAuthority
@@ -80,7 +86,13 @@ internal static class WorkflowStopAuthority
                 && timestamp.ValueKind != JsonValueKind.Null ? timestamp.GetInt64() : null;
             if (epoch != before || version < 0 || frequency != Stopwatch.Frequency
                 || (version > 0 && last is null) || (version == 0 && last is not null)) return null;
-            return new(epoch, version, last, frequency);
+            return new(epoch, version, last, frequency)
+            {
+                PreviousPurchaseStopTimestamp = data.TryGetProperty("previousPurchaseStopTimestamp", out var previous)
+                    && previous.ValueKind == JsonValueKind.Number && previous.TryGetInt64(out var stamp) && stamp > 0 ? stamp : null,
+                PreviousStopHistoryKnown = !data.TryGetProperty("previousStopHistoryKnown", out var known)
+                    || known.ValueKind == JsonValueKind.True
+            };
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
         { return null; }

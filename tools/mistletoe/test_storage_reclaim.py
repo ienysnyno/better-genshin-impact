@@ -79,6 +79,70 @@ class ReclamationTests(unittest.TestCase):
             self.assertEqual((out/'app.dll').exists(),proof_job != 'same-job')
             self.assertTrue((recovery/'recovery-required.json').exists())
 
+    def test_missing_request_only_recovers_proven_prelaunch_failure(self):
+        job='Local\\Mistletoe-'+'a'*32
+        cases={'legacy':False,'explicit':False,'mismatched_job':True,'active_job':True,
+               'inflight':True,'identity':True,'result':True,'stdout':True,'partial_request':True,
+               'missing_command':True,'wrong_artifacts':True,'nonempty_stdin':True,
+               'attempted':True,'conflicting_proof':True,'wrong_path':True}
+        for case,unresolved in cases.items():
+            with self.subTest(case=case):
+                namespace=self.root/'Build/validation-runs'/case
+                artifacts=namespace/'artifacts'; artifacts.mkdir(parents=True)
+                records=namespace/'records'; recovery=records/'recovery'; recovery.mkdir(parents=True)
+                request=records/'validation-process-request.json'
+                marker=recovery/'recovery-required.json'
+                failure={'job':job,'request':str(request),'reason':'cancel/error/unknown terminal; original request remains counted'}
+                proof={'job':job,'active_processes':0}
+                if case=='mismatched_job': proof['job']='Local\\Mistletoe-'+'b'*32
+                if case=='active_job': proof['active_processes']=1
+                if case in {'explicit','attempted','conflicting_proof'}:
+                    failure['launch_attempted']=case=='attempted'
+                    proof['launch_attempted']=case!='explicit'
+                if case=='wrong_path': failure['request']=str(self.root/'validation-process-request.json')
+                marker.write_bytes(encode(failure))
+                (records/'validation-cleanup.json').write_bytes(encode(proof))
+                if case not in {'explicit','missing_command'}:
+                    (records/'command.json').write_bytes(encode({'argv':['tool',str(artifacts) if case!='wrong_artifacts' else 'other'],
+                                                               'cwd':str(self.root)}))
+                (records/'validation-stdin.txt').write_bytes(b'input' if case=='nonempty_stdin' else b'')
+                if case=='inflight': (recovery/'inflight.json').write_bytes(encode(failure))
+                if case in {'identity','result','stdout'}:
+                    (records/('validation-'+{'identity':'process-identity.json','result':'process-result.json','stdout':'stdout.log'}[case])).write_bytes(b'launch evidence')
+                if case=='partial_request': request.write_bytes(b'{')
+                entry={'isolated':True,'namespace':str(namespace),'temporary_outputs':[str(artifacts)],
+                       'recovery_directories':[str(recovery)]}
+                self.assertEqual(reclaim.unresolved_recovery(entry),unresolved)
+                self.assertTrue(marker.exists())
+                self.assertEqual(request.exists(),case=='partial_request')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows prelaunch Job proof')
+    def test_request_publication_failure_does_not_block_next_validation(self):
+        import process_runner
+        import validate_command
+        (self.root/'_workflow/storage-policy.json').write_bytes(encode(
+            dict(operation_bytes=1024*1024,retained_bytes=4*1024*1024,min_free_bytes=1)))
+        original=process_runner.publish
+        def fail_request(path,value):
+            if path.name=='validation-process-request.json':
+                raise Blocked('injected lock contention before process launch')
+            return original(path,value)
+        argv=[sys.executable,'-c',"raise RuntimeError('must not be launched')",'{artifacts}']
+        with patch.object(process_runner,'publish',side_effect=fail_request), self.assertRaisesRegex(Blocked,'before process launch'):
+            validate_command.run(self.root,argv,5)
+        control=s.control_dir(self.root)
+        entry=load(control/'ledger.json')['entries'][-1]
+        self.assertEqual(entry['state'],'failed')
+        records=Path(entry['namespace'])/'records'
+        failure=load(records/'recovery/recovery-required.json'); proof=load(records/'validation-cleanup.json')
+        self.assertIs(failure['launch_attempted'],False)
+        self.assertEqual(proof,{'job':failure['job'],'active_processes':0,'launch_attempted':False})
+        self.assertFalse((records/'validation-process-request.json').exists())
+        self.assertFalse((records/'validation-stdout.log').exists())
+        with s.IsolatedSession(self.root,reserve_bytes=4096): pass
+        self.assertTrue((records/'recovery/recovery-required.json').exists())
+        self.assertEqual(load(control/'ledger.json')['entries'][-2]['state'],'failed')
+
     def test_changed_or_tracked_files_are_kept(self):
         out=self.root/'Build/old/artifacts'; out.mkdir(parents=True)
         (out/'a.dll').write_bytes(b'old'); (out/'b.dll').write_bytes(b'keep')
@@ -315,6 +379,84 @@ class ReclamationTests(unittest.TestCase):
                 reclaim.prepare(self.root,s.control_dir(self.root),[out],'not safe')
         self.assertEqual(target.read_bytes(),b'keep')
 
+    def test_isolated_msbuild_cleanup_is_opt_in_and_preserves_evidence(self):
+        generated = ('obj/App/project.assets.json', 'obj/App/App.csproj.nuget.g.props',
+                     'obj/App/release/App.g.resources', 'obj/App/release/Views/Main.g.cs',
+                     'obj/App/release/Views/Main.baml', 'bin/App/release/Assets/Model/item.csv',
+                     'bin/App/release/dicts/STPhrases.txt')
+        keep = ('obj/App/release/notes.txt', 'obj/App/release/Source.cs', 'obj/App/result.json',
+                'obj/App/release/User/App.g.resources', 'bin/App/release/Assets/unknown.csv',
+                'bin/App/release/User/Assets/item.csv', 'bin/App/release/error.txt',
+                'input-snapshot/obj/App/release/App.g.resources', 'proof.log', 'failure.trx')
+        for session in (s.Session, s.IsolatedSession):
+            with session(self.root, 'test') as guard:
+                out=guard.temporary_output()
+                for name in generated + keep:
+                    guard.write(out/name,b'content')
+                manifest = ('bin/App/release/Assets/Model/item.csv', 'bin/App/release/dicts/STPhrases.txt',
+                            'bin/App/release/User/Assets/item.csv', 'bin/App/release/error.txt')
+                guard.write(out/'obj/App/release/App.csproj.FileListAbsolute.txt',
+                            '\n'.join(str(out/name) for name in manifest).encode())
+            for name in generated:
+                self.assertEqual((out/name).exists(), session is s.Session, name)
+            for name in keep:
+                self.assertEqual((out/name).read_bytes(), b'content', name)
+            if session is s.IsolatedSession:
+                entry=load(guard.control/'ledger.json')['entries'][-1]
+                self.assertEqual(entry['actual_retained_bytes'],s.size([out.parent]))
+
+    def test_publish_and_custom_output_reclaim_only_listed_temporary_assets(self):
+        with s.IsolatedSession(self.root) as guard:
+            out=guard.temporary_output()
+            copies=('bin/ReleasePublish/Assets/map.png','bin/App/publish/dicts/items.txt',
+                    'out/Assets/Model/slim.onnx')
+            keep=('bin/ReleasePublish/App.zip','bin/ReleasePublish/User/Assets/mine.png',
+                  'out/Assets/settings.json','out/report.txt','out/Assets/unlisted.png')
+            for name in copies + keep:
+                guard.write(out/name,b'original')
+            guard.write(out/'obj/App/release/PublishOutputs.abc.txt',
+                        '\n'.join(str(out/name) for name in copies[:2]+keep[:-1]).encode())
+            guard.write(out/'obj/App/release/App.csproj.FileListAbsolute.txt',str(out/copies[2]).encode())
+        for name in copies:
+            self.assertFalse((out/name).exists(),name)
+        for name in keep:
+            self.assertEqual((out/name).read_bytes(),b'original',name)
+
+    def test_isolated_retry_after_locked_file_rechecks_identity_and_remaining_bytes(self):
+        original=Path.unlink
+        def locked(path, *args, **kwargs):
+            if path.name in ('App.g.resources','project.assets.json'): raise PermissionError('busy')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', locked), s.IsolatedSession(self.root) as guard:
+            out=guard.temporary_output()
+            resource=out/'obj/App/release/App.g.resources'
+            changed=out/'obj/App/project.assets.json'
+            guard.write(resource,b'locked'); guard.write(changed,b'generated')
+        self.assertTrue(resource.exists())
+        changed.write_bytes(b'replaced')
+        with s.IsolatedSession(self.root): pass
+        self.assertFalse(resource.exists())
+        self.assertEqual(changed.read_bytes(),b'replaced')
+        entry=load(guard.control/'ledger.json')['entries'][0]
+        self.assertEqual(entry['actual_retained_bytes'],len(b'replaced'))
+        self.assertEqual(entry['released_unique_bytes'],len(b'locked'))
+
+    def test_isolated_interrupted_cleanup_and_unknown_owner(self):
+        with patch.object(reclaim, 'prepare', side_effect=OSError('interrupted')):
+            with s.IsolatedSession(self.root) as guard:
+                first=guard.temporary_output()/'obj/App/release/App.g.resources'
+                guard.write(first,b'generated')
+        self.assertTrue(first.exists())
+        with s.IsolatedSession(self.root) as guard:
+            self.assertFalse(first.exists())
+            second=guard.temporary_output()/'obj/App/release/App.g.resources'
+            guard.write(second,b'keep'); guard.process_unknown=True
+        entries=load(guard.control/'ledger.json')['entries']
+        self.assertEqual(entries[0]['actual_retained_bytes'],0)
+        self.assertNotIn('cleanup_pending_reason',entries[0])
+        self.assertEqual(entries[1]['state'],'unknown')
+        self.assertEqual(second.read_bytes(),b'keep')
+
     def test_completed_output_recovered_after_interrupted_cleanup(self):
         with patch.object(reclaim,'prepare',side_effect=OSError('interrupted')):
             with s.Session(self.root,'old') as guard:
@@ -332,6 +474,8 @@ class ReclamationTests(unittest.TestCase):
             argv=[sys.executable,'-c',
                 "from pathlib import Path; import sys; p=Path(sys.argv[1]); "
                 "(p/'test.dll').write_bytes(b'generated'); (p/'proof.log').write_text('proof'); "
+                "obj=p/'obj/App/release'; obj.mkdir(parents=True); "
+                "(obj/'App.g.resources').write_bytes(b'partial WPF build'); "
                 "print('real runner'); sys.exit(int(sys.argv[2]))", '{artifacts}',str(code)]
             if code:
                 with self.assertRaises(validate_command.ValidationFailed) as failure:
@@ -341,9 +485,60 @@ class ReclamationTests(unittest.TestCase):
             else:
                 records=validate_command.run(self.root,argv,15)
             self.assertFalse((records.parent/'artifacts/test.dll').exists())
+            self.assertFalse((records.parent/'artifacts/obj/App/release/App.g.resources').exists())
             self.assertEqual((records.parent/'artifacts/proof.log').read_text(),'proof')
             self.assertEqual(load(records/'result.json')['exit_code'],code)
             self.assertIn('real runner',(records/'validation-stdout.log').read_text())
+
+    def test_wait_only_for_temporary_contention_before_command(self):
+        from contextvars import Context
+        from contextlib import ExitStack
+        import validate_command
+        (self.root/'_workflow/storage-policy.json').write_bytes(encode(
+            dict(operation_bytes=4096,retained_bytes=4096,min_free_bytes=1)))
+        peer=s.IsolatedSession(self.root,reserve_bytes=4096)
+        context=Context()
+        context.run(peer.__enter__)
+        with ExitStack() as stack, self.assertRaises(s.ReservationBusy):
+            validate_command.admit(stack,s.IsolatedSession(self.root),0)
+        def release(_):
+            self.assertFalse((peer.control/'writer.lock').exists())
+            context.run(peer.__exit__,None,None,None)
+        with ExitStack() as stack, patch.object(validate_command, 'time') as clock:
+            clock.monotonic.return_value=0
+            clock.sleep.side_effect=release
+            command=validate_command.admit(stack,s.IsolatedSession(self.root),10)
+            clock.sleep.assert_called_once()
+            self.assertEqual(len(s.active_entries(s.read_ledger(peer.control))),1)
+            command.write(command.temporary_output()/'keep.log',b'proof')
+        with ExitStack() as stack, patch.object(validate_command,'time') as clock:
+            with self.assertRaisesRegex(Blocked,'retained\\+reserved'):
+                validate_command.admit(stack,s.IsolatedSession(self.root,reserve_bytes=4096),10)
+            clock.sleep.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Job Object entry')
+    def test_cli_compacts_only_long_success_stdout(self):
+        import validate_command
+        (self.root/'_workflow/storage-policy.json').write_bytes(encode(
+            dict(operation_bytes=1024*1024,retained_bytes=4*1024*1024,min_free_bytes=1)))
+        text=b'begin\n'+b'line\n'*40000+b'end\n'
+        for code,flags in ((0,[]),(0,['--keep-full-logs']),(7,[])):
+            cmd=[sys.executable,'-B',validate_command.__file__,'--root',str(self.root),*flags,'--',
+                 sys.executable,'-c',"import sys; sys.stdout.buffer.write(b'begin\\n'+b'line\\n'*40000+b'end\\n'); "
+                 "sys.stderr.buffer.write(b'warning'*20000); sys.exit(int(sys.argv[1]))",str(code),'{artifacts}']
+            proc=subprocess.run(cmd,capture_output=True,text=True,timeout=20)
+            self.assertEqual(proc.returncode,code,proc.stderr)
+            records=Path(proc.stdout.strip()); result=load(records/'result.json')
+            data=Path(result['stdout']).read_bytes()
+            self.assertEqual(Path(result['stderr']).read_bytes(),b'warning'*20000)
+            if code or flags:
+                self.assertEqual(data,text)
+                self.assertNotIn('stdout_original_bytes',result)
+            else:
+                self.assertEqual(result['stdout_original_bytes'],len(text))
+                self.assertLess(len(data),66000)
+                self.assertTrue(data.startswith(b'begin\n') and data.endswith(b'end\n'))
+                self.assertIn(b'bytes omitted',data)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Job Object entry')
     def test_parallel_worktree_validations_hold_independent_quota_and_cleanup(self):

@@ -76,6 +76,7 @@ public partial class App : Application
             return;
         }
 
+        var openedAt = DateTimeOffset.Now;
         LaunchIntent = StartupLaunchIntent.FromArguments(e.Args);
         // 单例检测：第二个实例时触发事件让第一个实例弹窗，然后退出
         var ownsInstance = false;
@@ -94,6 +95,9 @@ public partial class App : Application
             Shutdown();
             return;
         }
+
+        // 在任何执行存储初始化之前固定本实例的运行目录。启动器和转发参数的短进程不参与。
+        AssistantDataDirectory.BindDesktopExecution();
 
         // 启动后台线程监听跨进程弹窗事件（第二个实例触发时，把本窗口弹窗到前台）
         StartShowWindowEventListener();
@@ -132,6 +136,7 @@ public partial class App : Application
         viewModel.PrimeStartupRoomView(_appConfig);
         if (HoeingPagePerfLog.IsRequested(e.Args)) viewModel.EnableHoeingPagePerfLog();
         _mainWindow = new MainWindow(viewModel);
+        _mainWindow.Mistletoe.PrepareFirstPage(_appConfig, openedAt, _startContinuousPlanFromArguments);
 
         StartContinuousCliListener();
 

@@ -20,6 +20,7 @@ public partial class MainViewModel
         CancelPendingCoordinatedBegin();
         var self = _config?.PlayerUid ?? "";
         var selected = (targets ?? []).Where(t => !string.IsNullOrEmpty(t)).Distinct().ToList();
+        SupersedeRemotePurchaseResets(broadcastAll ? ["*"] : selected.Count == 0 ? [self] : selected);
         var stop = new RemoteCommand
         {
             Cmd = "stop", Sender = _config?.PlayerName ?? "", SenderUid = self,
@@ -29,11 +30,16 @@ public partial class MainViewModel
         };
         if (closeBgi) stop.Params["closeBgi"] = "true";
         // Start locally before the first network await. The broadcast echo shares this command ID.
+        var hadOrdinaryPending = _intentLifecycle.ReadOrdinaryPending() is { Closed: false };
         var local = IsExecutorMode && (broadcastAll || selected.Count == 0 || selected.Contains("*") || selected.Contains(self))
             ? StopLocalAsync() : Task.CompletedTask;
         try
         {
             var remote = IsObserverMode ? selected : selected.Where(t => t != self).ToList();
+            // 本机先停；再以同一命令号撤销服务端尚未被本机轮询领取的指令。回声沿同一停止去重。
+            if ((IsPotRoom || IsArtifactsPurchaseRoom || CurrentPurchaseGroup != null || hadOrdinaryPending) && IsExecutorMode
+                && (selected.Count == 0 || selected.Contains(self)) && !remote.Contains(self))
+                remote.Add(self);
             if (broadcastAll) remote = ["*"];
             if (remote.Count > 0)
             {
@@ -51,7 +57,9 @@ public partial class MainViewModel
 
         async Task StopLocalAsync()
         {
-            // 本机单独停止不走服务端的全停止广播。并行撤销首轮同步前的旧请求，不能等网络才停本机。
+            // 本机先封住首轮同步前的旧请求；小号托管与团购报名分别撤销。
+            if ((IsArtifactsPurchaseRoom || CurrentPurchaseGroup != null) && GetPurchaseState(true) is { } current)
+                current.LastLocalStopUtc = DateTimeOffset.UtcNow;
             if (!broadcastAll && !selected.Contains("*") && _signalRClient is { IsControlRoomReady: true } client)
                 ObserveOnlineTask(WithdrawOwnHolderRequestAsync(client), "本机停止撤销小号请求");
             var result = await ExecuteCommandWithHoeingStopAsync(stop);
@@ -99,6 +107,24 @@ public partial class MainViewModel
             return new() { ErrorCode = "observer_mode", Message = "遥控端不执行本机任务，停止需发送给对应执行端" };
         if (command.ExpiresAtUtc <= DateTimeOffset.UtcNow)
             return new() { ErrorCode = "request_expired", Message = "停止命令已过期，未执行" };
+        if (IsPotRoom && _potWork is { RequestedAtUtc: { } newPotRequest } work && work.Identity == PotIdentity
+            && DateTimeOffset.TryParse(command.Params?.GetValueOrDefault("potStopRequestedAtUtc")?.ToString(), out var potStop)
+            && newPotRequest > potStop)
+            return new() { ErrorCode = "pot_stop_target_changed", Message = "原罐子停止已被更新的任务请求取代" };
+        var supersededResetId = command.Params?.GetValueOrDefault("supersededPurchaseResetId")?.ToString();
+        var stoppedAt = DateTimeOffset.TryParse(command.Params?.GetValueOrDefault("purchaseStopRequestedAtUtc")?.ToString(),
+            out var requestedStop) ? PurchaseResetTimestamp(requestedStop) : null;
+        if (stoppedAt.HasValue && _purchaseState is { } purchase && purchase.Identity == PurchaseIdentity()
+            && IsPurchaseStopOlderThanReset(purchase, supersededResetId, stoppedAt))
+            return new() { ErrorCode = "purchase_stop_target_changed", Message = "旧团购停止已被更新的人工重置取代" };
+        if (int.TryParse(command.Params?.GetValueOrDefault("purchaseStopGeneration")?.ToString(), out var purchaseGeneration)
+            && _intentLifecycle.ArmedOnlineGeneration is { } latestPurchase && latestPurchase > purchaseGeneration
+            && _purchaseState?.AutomaticHolderGeneration != latestPurchase
+            && !(_purchaseState is { } renewed && renewed.Identity == PurchaseIdentity()
+                && renewed.LastGeneration == latestPurchase && renewed.MatchesReplacedRegistration(purchaseGeneration))
+            && (_purchaseState is not { } pendingReset || pendingReset.Identity != PurchaseIdentity()
+                || !StopsCurrentPurchaseReset(pendingReset, supersededResetId, latestPurchase)))
+            return new() { ErrorCode = "purchase_stop_target_changed", Message = "原团购停止已被更新的上线指令替代" };
         // A user Stop cannot depend on the lifetime of the driver being stopped.
         using var requestAuthority = TaskCenterDriveAuthority.EnterHostMaintenance();
         CancelWaitingAssistantRoomSwitch();
@@ -115,6 +141,7 @@ public partial class MainViewModel
         }
         try
         {
+            if (IsPotRoom) CancelLocalPot();
             CancelRoomOrchestrationPending("本机全停止", revokeOnline: true);
             CancelArtifactsPurchaseIntent();
             _intentLifecycle.OnManualCleared();
@@ -203,10 +230,43 @@ public partial class MainViewModel
             && Volatile.Read(ref _ordinaryStopInProgress) > 0)
             return new CommandResult { ErrorCode = "stop_in_progress", Message = "正在完成停止，本次启动未发送" };
         if (IsAllStop(command)) return await ExecuteAllStopAsync(command);
+        if (command.Cmd == "hotkey_execute" && command.Params?.GetValueOrDefault("hotkeyConfigName")?.ToString() == "SuspendHotkey"
+            && (IsArtifactsPurchaseRoom || command.Params.ContainsKey("purchasePauseInstruction")))
+            return await TogglePurchasePauseAsync(command);
         if (command.Cmd is ("start_group" or "start_oneclick" or "start_bgi" or "hotkey_execute"))
         {
+            var executor = _commandExecutor;
+            if (executor is null) return new CommandResult { Message = "本机执行器不可用" };
+            var stopVersion = executor.CaptureStopVersion();
+            var startVersion = executor.BeginManualStart();
             NoteRoomOrchestrationNewIntent("有更新的本机任务指令");
-            await CancelPurchaseForNewManualWorkAsync();
+            var workAt = DateTimeOffset.UtcNow;
+            ArtifactsPurchaseLocalState? sideWork = null;
+            if (command.Cmd is "start_group" or "start_oneclick" or "hotkey_execute")
+            {
+                try { sideWork = await BeginPurchaseSideWorkAsync(workAt); }
+                catch (OperationCanceledException)
+                { return new() { ErrorCode = "not_current", Message = "核对期间原团购派工或停止状态已变化，未操作新任务" }; }
+            }
+            CommandResult? result = null;
+            try
+            {
+                if (sideWork == null)
+                    await CancelPurchaseForNewManualWorkAsync(includeWaiting: command.Cmd != "start_bgi");
+                else
+                {
+                    if (_signalRClient is { } connection)
+                        ObserveOnlineTask(PollArtifactsPurchaseRoomAsync(connection), "保留轮候并优先执行人工任务");
+                    if (sideWork.PendingActionStops() is { Length: > 0 } stops)
+                        await FinishStoppedPurchaseActionsAsync(sideWork, stops);
+                }
+                if (_taskCenterHost is { } host) await host.DrainCancelledPurchasePostAdmissionAsync();
+                return result = await executor.ExecuteAsync(command, stopVersion, startVersion);
+            }
+            finally
+            {
+                if (sideWork != null) EndPurchaseSideWork(sideWork, workAt, result);
+            }
         }
         if (command.Cmd != "stop")
             return _commandExecutor is not null
@@ -245,8 +305,10 @@ public partial class MainViewModel
         }
         try
         {
+            if (IsPotRoom) CancelLocalPot();
             CancelRoomOrchestrationPending("本机停止", revokeOnline: true);
             CancelArtifactsPurchaseIntent();
+            _intentLifecycle.WithdrawOrdinaryPending();
             return _commandExecutor is not null
                 ? await _commandExecutor.ExecuteAsync(command)
                 : new CommandResult { Message = "本机执行器不可用" };

@@ -35,7 +35,7 @@ public sealed partial class RoomOperations
                         || !IsInControlRoomOrRemote(ctx, session.Group)))
                     return new(false, Reason: "当前连接身份不能登记房间");
                 var result = _controlRoomAuth.Create(password, playerUid, allowedUids, ownerPublicKey, gameNicknames, roomType);
-                if (result.Rebuilt) _purchaseRooms.Remove("CTRL_" + result.RoomCode);
+                if (result.Rebuilt) RetirePurchaseRoom("CTRL_" + result.RoomCode);
                 return result;
             }
         }
@@ -189,6 +189,11 @@ public sealed partial class RoomOperations
                 {
                     _roomManager.AddToControlRoom(group, ctx.ConnectionId, session.PlayerUid,
                         session.PlayerName, session.ClientInstanceId, session.MachineId, initialStatus);
+                    // 两种已认证执行端入口都按实际登记时刻推进团购等待，成员广播可能晚于原截止。
+                    var registeredAtUtc = _roomManager.ControlUtcNow;
+                    if (IsPurchaseRoom(group)
+                        && GetPurchaseRuntime(group) is { State: { Started: true, IsTerminal: false } } purchase)
+                        UpdatePurchaseAvailability(group, purchase, registeredAtUtc);
                     ObserveHolderConnection(group, session.PlayerUid);
                 }
                 session.Stage = ControlRoomStage.Ready;
@@ -240,7 +245,7 @@ public sealed partial class RoomOperations
     }
 
     public async Task<ControlRoomLeaveResult> LeaveControlRoomAsync(GatewayHandlerContext ctx, string roomCode,
-        bool withdrawOnlineIntent = false, bool bgiPrioritySwitch = false)
+        bool withdrawOnlineIntent = false, bool bgiPrioritySwitch = false, int purchaseCompletionGeneration = 0)
     {
         var gate = ControlConnectionGate(ctx.ConnectionId);
         await gate.WaitAsync();
@@ -257,16 +262,71 @@ public sealed partial class RoomOperations
                 {
                     if (!session.Observer && _roomManager.GetUidByConnectionId(group, ctx.ConnectionId) == session.PlayerUid)
                     {
+                        var settledMainIntent = false;
+                        // 与房间停止和重置共用批次锁，核对最后一次团购同步后是否撤销了自动离房。
+                        if (purchaseCompletionGeneration > 0)
+                        {
+                            var purchase = GetPurchaseRuntime(group);
+                            if (_purchaseReadErrors.ContainsKey(group)) return new(false, true, "正在核对原团购收尾授权");
+                            if (purchase == null || !IsPurchaseRoom(group) || _controlRoomAuth.IsBlocked(session.PlayerUid)
+                                || purchase.Instructions.GetValueOrDefault(session.PlayerUid)?.Any(i =>
+                                    i.Kind is "ResetLocal" or "ManualOnline" || i.Kind == "StopPurchase"
+                                        && (i.OnlineGeneration is not { } stopped || stopped >= purchaseCompletionGeneration)) == true
+                                || purchase.Recovery.CompletionGenerations.TryGetValue(session.PlayerUid, out var current)
+                                    && current != purchaseCompletionGeneration
+                                || purchase.Recovery.Completions.TryGetValue(session.PlayerUid, out var owner)
+                                    && (owner.InstanceId.Length > 0 ? owner.InstanceId != session.ClientInstanceId
+                                        : owner.ConnectionId != ctx.ConnectionId))
+                                return new(false, Reason: "原团购后继已被新任务、停止或重置取代", PurchaseCompletionStopped: true);
+
+                            // 其他主号仍在跑时，本人的原上线登记可能尚未清除。只允许同一执行端带着
+                            // 已结清的这一代离房，由 DetachControlRoomMember 一并解除，不撤回新报名。
+                            if (purchase.Recovery.CompletionGenerations.GetValueOrDefault(session.PlayerUid) == purchaseCompletionGeneration
+                                && purchase.State.Snapshot().Mains.Any(m => m.Uid == session.PlayerUid && m.Participating
+                                    && m.Phase == ArtifactsGroupPurchaseMainPhase.Settled && m.CompletionActionRequested
+                                    && m.RetryAfterRelease == null && !m.ResumeAfterRelease && !m.ResetAfterRelease))
+                            {
+                                var online = _roomManager.GetControlRoomPlayers(group).Where(p => p.Online && p.PlayerUid == session.PlayerUid).ToArray();
+                                settledMainIntent = online is [var main] && main.ConnectionId == ctx.ConnectionId
+                                    && SamePurchaseSource(purchase, main) && HasPurchaseReceipt(group, main, purchaseCompletionGeneration, _roomManager.ControlUtcNow);
+                            }
+                        }
+                        if (IsPotRoom(group))
+                        {
+                            // 只对明确离房让位。传输断开走 DisconnectControlRoomAsync，不推断已退出或已退队。
+                            if (withdrawOnlineIntent || bgiPrioritySwitch) StopPotExecutor(group, ctx.ConnectionId, "");
+                            if (PotIntentBusy(group, session.PlayerUid))
+                                return new(false, true, "原房间的罐子任务尚未结清，请保持连接等待作业退出和退队");
+                        }
                         if (HasUnsettledControlRoomBatch(group, session.PlayerUid))
                             return new(false, true, "本机在原房间的联机批次仍在执行或收尾");
-                        if (!withdrawOnlineIntent && _roomManager.HasLiveOnlineIntent(group, session.PlayerUid, _roomManager.ControlUtcNow))
+                        if (!withdrawOnlineIntent && !settledMainIntent
+                            && _roomManager.HasLiveOnlineIntent(group, session.PlayerUid, _roomManager.ControlUtcNow))
                             return new(false, true, "本机在原房间的上线意图仍在等待开批");
+                        // 只等本人的原作业退出及必要的退队证明，保留原连接以补交离房前丢失的终态。
+                        if ((withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group)
+                            && GetPurchaseRuntime(group) is { } source)
+                        {
+                            var state = source.State.Snapshot();
+                            var holder = state.OwnerOf(session.PlayerUid)?.Holders.Any(h => h.Uid == session.PlayerUid
+                                && !h.PhysicallyReleased) == true;
+                            var main = state.Mains.Any(m => m.Uid == session.PlayerUid && m.RoundId.Length > 0
+                                && m.Phase != ArtifactsGroupPurchaseMainPhase.Settled);
+                            var executor = _roomManager.GetControlRoomPlayers(group).FirstOrDefault(p => p.ConnectionId == ctx.ConnectionId);
+                            if ((holder || main) && executor != null && PurchaseOwnerMatches(source, state, executor))
+                            {
+                                WithdrawPurchaseMember(group, ctx.ConnectionId, requireHolderRelease: true);
+                                return new(false, true, holder ? "原团购占位尚未确认作业退出和实际退队，将继续原房核对"
+                                    : "原团购主号作业尚未确认退出，将继续原房核对");
+                            }
+                        }
                         if (bgiPrioritySwitch && _controlBatches.TryGetValue(group, out var batch))
                             batch.RecordBgiRoomDeparture(session.PlayerUid, session.ClientInstanceId);
-                        if ((withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group))
+                        if (!settledMainIntent && (withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group))
                             WithdrawPurchaseMember(group, ctx.ConnectionId);
                     }
-                    // Removing this connection also disarms its waiting intent under the batch admission lock.
+                    // 成功的明确离房撤回原执行端的稳定候场；网络断开另走保留请求的断线入口。
+                    _roomManager.WithdrawRecoverableOnlineForConnection(group, ctx.ConnectionId);
                     DetachControlRoomMember(group, ctx.ConnectionId);
                 }
                 session.Stage = ControlRoomStage.Leaving;
@@ -316,9 +376,10 @@ public sealed partial class RoomOperations
     public ControlRoomAccessResult GetControlRoomAccess(string roomCode, string password, string playerUid)
     {
         if (!ControlRoomAuth.IsMemberUid(playerUid)) return new(false, Reason: "成员 UID 无效");
+        string? instance;
         try
         {
-            var reason = AuthRejection(_controlRoomAuth.Authenticate(roomCode, password, playerUid, []));
+            var reason = AuthRejection(_controlRoomAuth.AuthenticateRoomAccess(roomCode, password, playerUid, out instance));
             if (reason is not null) return new(false, Reason: reason);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -332,12 +393,12 @@ public sealed partial class RoomOperations
             var busy = IsControlRoomUidBusy(group, playerUid, _roomManager.ControlUtcNow);
             var joined = _controlRoomSessions.Values.Any(session => session.Group == group
                 && session.PlayerUid == playerUid && session.Stage != ControlRoomStage.Left);
-            return new(true, busy, joined, busy ? "该成员还有未结清的上线意图或批次" : "");
+            return new(true, busy, joined, busy ? "该成员还有未结清的上线意图或批次" : "", instance);
         }
     }
 
     private bool IsControlRoomUidBusy(string group, string uid, DateTime utcNow) =>
-        _roomManager.HasLiveOnlineIntent(group, uid, utcNow) || HasUnsettledControlRoomBatch(group, uid);
+        _roomManager.HasLiveOnlineIntent(group, uid, utcNow) || HasUnsettledControlRoomBatch(group, uid) || PotIntentBusy(group, uid);
 
     private bool HasUnsettledControlRoomBatch(string group, string uid) =>
         _controlBatches.TryGetValue(group, out var batch) && batch.HasUnsettledParticipant(uid);

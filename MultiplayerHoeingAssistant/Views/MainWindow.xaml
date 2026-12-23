@@ -1459,11 +1459,14 @@
                                                                 </CheckBox.Style>
                                                             </CheckBox>
                                                             <!-- 角色头像（元素色描边，圆角） -->
-                                                            <Rectangle Width="38" Height="38" RadiusX="11" RadiusY="11" Margin="0,0,10,0">
-                                                                <Rectangle.Fill><ImageBrush ImageSource="{Binding AvatarPath}" Stretch="UniformToFill"/></Rectangle.Fill>
-                                                                <Rectangle.Stroke><SolidColorBrush Color="{Binding AvatarRing}"/></Rectangle.Stroke>
-                                                                <Rectangle.StrokeThickness>1.5</Rectangle.StrokeThickness>
-                                                            </Rectangle>
+                                                            <Button Style="{StaticResource TextAction}" Padding="0" Margin="0,0,10,0" ToolTip="更换成员头像"
+                                                                    AutomationProperties.Name="更换成员头像" Click="ChangeMemberAvatar_Click">
+                                                                <Rectangle Width="38" Height="38" RadiusX="11" RadiusY="11">
+                                                                    <Rectangle.Fill><ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill"/></Rectangle.Fill>
+                                                                    <Rectangle.Stroke><SolidColorBrush Color="{Binding AvatarRing}"/></Rectangle.Stroke>
+                                                                    <Rectangle.StrokeThickness>1.5</Rectangle.StrokeThickness>
+                                                                </Rectangle>
+                                                            </Button>
                                                             <StackPanel VerticalAlignment="Center">
                                                                 <StackPanel Orientation="Horizontal">
                                                                     <TextBlock Text="{Binding PlayerName}" FontSize="15" FontWeight="Medium" Foreground="{StaticResource White}" VerticalAlignment="Center"/>
@@ -1472,7 +1475,35 @@
                                                                             IsEnabled="{Binding CanRemoteEdit}"
                                                                             Command="{Binding DataContext.RemoteConfigEditCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                             CommandParameter="{Binding}"/>
-                                                                    <!-- 所有房间视图下：在设置齿轮右侧显示成员登录房间标签 -->
+                                                                    <Button x:Name="MemberRoomSwitchButton"
+                                                                            Padding="4,0" MinHeight="22" Margin="4,0,0,0" VerticalAlignment="Center"
+                                                                            ToolTip="切换该成员的房间" AutomationProperties.Name="切换房间" ToolTipService.ShowOnDisabled="True"
+                                                                            Command="{Binding DataContext.MemberRoomSwitchCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                            CommandParameter="{Binding}">
+                                                                        <Button.Style>
+                                                                            <Style TargetType="Button" BasedOn="{StaticResource TextAction}">
+                                                                                <Style.Triggers>
+                                                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                                                        <Setter Property="Foreground" Value="{StaticResource White}"/>
+                                                                                    </Trigger>
+                                                                                    <Trigger Property="IsEnabled" Value="False">
+                                                                                        <Setter Property="Opacity" Value="0.5"/>
+                                                                                        <Setter Property="Cursor" Value="Arrow"/>
+                                                                                    </Trigger>
+                                                                                </Style.Triggers>
+                                                                            </Style>
+                                                                        </Button.Style>
+                                                                        <Border Width="22" Height="22" Background="Transparent">
+                                                                            <Viewbox Width="14" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                                <Canvas Width="24" Height="24">
+                                                                                    <Path Data="M 4.2,3.5 H 10.9 A 1.4,1.4 0 0 1 12.3,4.9 V 12.1 A 1.4,1.4 0 0 1 10.9,13.5 H 4.2 A 1.4,1.4 0 0 1 2.8,12.1 V 4.9 A 1.4,1.4 0 0 1 4.2,3.5 Z M 13.1,11 H 19.8 A 1.4,1.4 0 0 1 21.2,12.4 V 19.6 A 1.4,1.4 0 0 1 19.8,21 H 13.1 A 1.4,1.4 0 0 1 11.7,19.6 V 12.4 A 1.4,1.4 0 0 1 13.1,11 Z M 15,4 H 21 V 10 M 21,4 L 17,8 M 9,20 H 3 V 14 M 3,20 L 7,16"
+                                                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.8"
+                                                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                                                </Canvas>
+                                                                            </Viewbox>
+                                                                        </Border>
+                                                                    </Button>
+                                                                    <!-- 所有房间视图下：显示成员登录房间标签 -->
                                                                     <Border x:Name="MemberRoomLabelBadge" CornerRadius="6" Padding="7,1.5" Margin="8,0,0,0"
                                                                             BorderThickness="1" VerticalAlignment="Center"
                                                                             ToolTip="{Binding RoomLabelToolTip}"
@@ -1509,14 +1540,14 @@
                                                                     <!-- UID 与版本号之间的 · 分隔 -->
                                                                     <TextBlock Text="·" FontSize="10" Foreground="{StaticResource Dim}" Margin="5,0,0,0" VerticalAlignment="Center"/>
                                                                     <!-- BGI 版本号：与 UID 同字号同色的纯文本（无框），未上报显示 "-"。
-                                                                         登录房间自机=可点打开"更新BGI"；他人或只读视图=纯文本不可点 -->
+                                                                         登录房间成员均可打开更新窗口，旁观房间保持只读 -->
                                                                     <TextBlock Text="{Binding BgiVersionDisplay}" FontSize="10" Foreground="#C8C4DD"
                                                                                Margin="4,0,0,0" VerticalAlignment="Center">
                                                                         <TextBlock.Style>
                                                                             <Style TargetType="TextBlock">
                                                                                 <Setter Property="Visibility" Value="Visible"/>
                                                                                 <Style.Triggers>
-                                                                                    <DataTrigger Binding="{Binding CanUpdateLocalBgi}" Value="True">
+                                                                                    <DataTrigger Binding="{Binding IsActiveRoomMember}" Value="True">
                                                                                         <Setter Property="Visibility" Value="Collapsed"/>
                                                                                     </DataTrigger>
                                                                                 </Style.Triggers>
@@ -1525,20 +1556,17 @@
                                                                     </TextBlock>
                                                                     <Button FontSize="10" Padding="0" Margin="4,0,0,0"
                                                                             VerticalAlignment="Center"
-                                                                            AutomationProperties.Name="更新本机 BGI"
+                                                                            AutomationProperties.Name="更新该成员的 BGI"
                                                                             Command="{Binding DataContext.OpenUpdateBgiCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                             CommandParameter="{Binding}">
                                                                         <Button.Style>
                                                                             <Style TargetType="Button" BasedOn="{StaticResource TextAction}">
                                                                                 <Setter Property="Visibility" Value="Visible"/>
                                                                                 <Setter Property="Foreground" Value="#C8C4DD"/>
-                                                                                <Setter Property="ToolTip" Value="点击更新本机 BGI"/>
+                                                                                <Setter Property="ToolTip" Value="点击更新该成员的 BGI"/>
                                                                                 <Style.Triggers>
-                                                                                    <DataTrigger Binding="{Binding CanUpdateLocalBgi}" Value="False">
+                                                                                    <DataTrigger Binding="{Binding IsActiveRoomMember}" Value="False">
                                                                                         <Setter Property="Visibility" Value="Collapsed"/>
-                                                                                    </DataTrigger>
-                                                                                    <DataTrigger Binding="{Binding DataContext.RemoteUpdateAvailable, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
-                                                                                        <Setter Property="ToolTip" Value="有 BGI 更新可用，点击查看"/>
                                                                                     </DataTrigger>
                                                                                 </Style.Triggers>
                                                                             </Style>
@@ -1547,7 +1575,23 @@
                                                                             <TextBlock Text="{Binding BgiVersionDisplay}" VerticalAlignment="Center"/>
                                                                             <Ellipse x:Name="BgiUpdateDot" Width="6" Height="6" Margin="5,0,0,0"
                                                                                      VerticalAlignment="Center" Fill="{StaticResource Gold}"
-                                                                                     Visibility="{Binding DataContext.RemoteUpdateAvailable, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}"/>
+                                                                                     ToolTip="本机有可用更新">
+                                                                                <Ellipse.Style>
+                                                                                    <Style TargetType="Ellipse">
+                                                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                                                        <Style.Triggers>
+                                                                                            <MultiDataTrigger>
+                                                                                                <MultiDataTrigger.Conditions>
+                                                                                                    <Condition Binding="{Binding CanUpdateLocalBgi}" Value="True"/>
+                                                                                                    <Condition Binding="{Binding IsObserverMode}" Value="False"/>
+                                                                                                    <Condition Binding="{Binding DataContext.RemoteUpdateAvailable, RelativeSource={RelativeSource AncestorType=Window}}" Value="True"/>
+                                                                                                </MultiDataTrigger.Conditions>
+                                                                                                <Setter Property="Visibility" Value="Visible"/>
+                                                                                            </MultiDataTrigger>
+                                                                                        </Style.Triggers>
+                                                                                    </Style>
+                                                                                </Ellipse.Style>
+                                                                            </Ellipse>
                                                                         </StackPanel>
                                                                     </Button>
                                                                 </StackPanel>
@@ -1580,7 +1624,7 @@
                                                                     </Style.Triggers>
                                                                 </Style>
                                                             </Border.Style>
-                                                            <TextBlock FontSize="10" FontWeight="Medium" VerticalAlignment="Center"
+                                                            <TextBlock x:Name="MemberTaskBadge" FontSize="10" FontWeight="Medium" VerticalAlignment="Center"
                                                                        MaxWidth="400" TextTrimming="CharacterEllipsis">
                                                                 <TextBlock.Style>
                                                                     <Style TargetType="TextBlock">
@@ -1613,6 +1657,22 @@
                                                                                 <Setter Property="Text" Value="BGI任务状态待确认"/>
                                                                                 <Setter Property="Foreground" Value="{StaticResource Orange}"/>
                                                                             </MultiDataTrigger>
+                                                                            <MultiDataTrigger>
+                                                                                <MultiDataTrigger.Conditions>
+                                                                                    <Condition Binding="{Binding IsArtifactsPurchaseMember}" Value="True"/>
+                                                                                    <Condition Binding="{Binding TaskRunning}" Value="True"/>
+                                                                                </MultiDataTrigger.Conditions>
+                                                                                <Setter Property="ToolTip" Value="{Binding TaskDisplayText}"/>
+                                                                            </MultiDataTrigger>
+                                                                            <MultiDataTrigger>
+                                                                                <MultiDataTrigger.Conditions>
+                                                                                    <Condition Binding="{Binding IsArtifactsPurchaseMember}" Value="True"/>
+                                                                                    <Condition Binding="{Binding Online}" Value="False"/>
+                                                                                </MultiDataTrigger.Conditions>
+                                                                                <Setter Property="Text" Value="离线"/>
+                                                                                <Setter Property="Foreground" Value="{StaticResource Pyro}"/>
+                                                                                <Setter Property="ToolTip" Value="{x:Null}"/>
+                                                                            </MultiDataTrigger>
                                                                         </Style.Triggers>
                                                                     </Style>
                                                                 </TextBlock.Style>
@@ -1644,6 +1704,8 @@
                                                             <TextBlock Text="{Binding ArtifactsPurchaseStatus}" FontSize="11" TextWrapping="Wrap"
                                                                        Foreground="{StaticResource GoldText}" VerticalAlignment="Center"/>
                                                         </DockPanel>
+                                                        <TextBlock Text="{Binding PotStatus}" Foreground="{StaticResource GoldText}" TextWrapping="Wrap"
+                                                                   FontSize="12" Margin="0,4,0,0" Visibility="{Binding IsPotMember, Converter={StaticResource BoolToVis}}"/>
                                                         <!-- 操作栏（文字按钮，融入卡片） -->
                                                         <Grid Margin="0,4,0,0">
                                                             <Grid.ColumnDefinitions>
@@ -1658,6 +1720,10 @@
                                                                             <Setter Property="Content" Value="🔗 锄地"/>
                                                                             <Style.Triggers>
                                                                                 <DataTrigger Binding="{Binding IsArtifactsPurchaseMember}" Value="True"><Setter Property="Content" Value="🔗 团购"/></DataTrigger>
+                                                                                <DataTrigger Binding="{Binding IsPotMember}" Value="True">
+                                                                                    <Setter Property="Content" Value="自动选线"/>
+                                                                                    <Setter Property="IsEnabled" Value="False"/>
+                                                                                </DataTrigger>
                                                                             </Style.Triggers>
                                                                         </Style>
                                                                     </Button.Style>
@@ -1884,16 +1950,88 @@
                             <!-- 快捷指令 -->
                             <Border Grid.Row="2" Style="{StaticResource QuestCard}" Padding="14,11">
                                 <StackPanel>
-                                    <Grid Margin="0,0,0,9">
+                                    <Grid x:Name="QuickCommandsHeader" Margin="0,0,0,9">
                                         <TextBlock Text="快捷指令" Style="{StaticResource SectionTitle}"/>
-                                        <Border Height="1" Background="#40D4AF37" VerticalAlignment="Center" Margin="64,0,0,0"/>
+                                        <DockPanel Margin="64,0,0,0">
+                                            <StackPanel x:Name="PurchaseDebugIndicator" DockPanel.Dock="Right" Orientation="Horizontal"
+                                                        Margin="8,0,0,0" VerticalAlignment="Center"
+                                                        Visibility="{Binding ShowPurchaseDebugIndicator, Converter={StaticResource BoolToVis}}"
+                                                        ToolTip="当前登录房间已开启短线调试。各主号从下一轮起只跑 1 条采集线，保留占位和交接。">
+                                                <Ellipse Width="6" Height="6" Fill="{StaticResource Orange}" Margin="0,0,5,0"/>
+                                                <TextBlock Text="短线调试模式" FontSize="11" Foreground="{StaticResource GoldText}"/>
+                                            </StackPanel>
+                                            <Grid>
+                                                <Border Height="1" Background="#40D4AF37" VerticalAlignment="Center">
+                                                    <Border.Style>
+                                                        <Style TargetType="Border">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding ElementName=PurchaseHeader, Path=Visibility}" Value="Visible">
+                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Border.Style>
+                                                </Border>
+                                                <DockPanel x:Name="PurchaseHeader" VerticalAlignment="Center" ToolTip="{Binding ArtifactsPurchaseHeaderToolTip}">
+                                                    <DockPanel.Style>
+                                                        <Style TargetType="DockPanel">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                            <Style.Triggers>
+                                                                <MultiDataTrigger>
+                                                                    <MultiDataTrigger.Conditions>
+                                                                        <Condition Binding="{Binding IsArtifactsPurchaseRoom}" Value="True"/>
+                                                                        <Condition Binding="{Binding CanOperateDisplayedRoom}" Value="True"/>
+                                                                    </MultiDataTrigger.Conditions>
+                                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                                </MultiDataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </DockPanel.Style>
+                                                    <TextBlock DockPanel.Dock="Left" Foreground="{StaticResource Dim}" FontSize="11" Margin="0,0,8,0">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Text" Value="团购"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsPurchaseViewHistorical}" Value="True">
+                                                                        <Setter Property="Text" Value="团购历史 · 待同步"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding ArtifactsPurchaseCounts}" Foreground="{StaticResource GoldText}"
+                                                               FontSize="11" Margin="8,0,0,0" x:Name="PurchaseHeaderCounts"/>
+                                                    <TextBlock Text="{Binding ArtifactsPurchaseSummary}" Foreground="{StaticResource GoldText}"
+                                                               FontSize="11" TextTrimming="CharacterEllipsis" x:Name="PurchaseHeaderSummary"/>
+                                                </DockPanel>
+                                            </Grid>
+                                        </DockPanel>
                                     </Grid>
-                                    <TextBlock Text="{Binding ArtifactsPurchaseSummary}" Foreground="{StaticResource GoldText}" FontSize="11" TextWrapping="Wrap"
-                                               Margin="0,0,0,8" Visibility="{Binding IsArtifactsPurchaseRoom, Converter={StaticResource BoolToVis}}"/>
+                                    <DockPanel Visibility="{Binding HasPurchaseFinalWait, Converter={StaticResource BoolToVis}}"
+                                               IsEnabled="{Binding CanOperateDisplayedRoom}" Margin="0,0,0,8">
+                                        <Button DockPanel.Dock="Right" Content="结束本批离线等待" Style="{StaticResource BtnGhost}"
+                                                Padding="8,5" Margin="8,0,0,0" Command="{Binding EndPurchaseFinalWaitCommand}"
+                                                IsEnabled="{Binding CanEndPurchaseFinalWait}" ToolTipService.ShowOnDisabled="True"
+                                                ToolTip="仅在剩余主号均离线且已确认原轮释放后可用，需再次确认"/>
+                                        <TextBlock Text="{Binding PurchaseFinalWaitText}" Foreground="{StaticResource GoldText}" FontSize="12"
+                                                   VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                    </DockPanel>
+                                    <StackPanel Visibility="{Binding IsPotRoom, Converter={StaticResource BoolToVis}}" IsEnabled="{Binding CanOperateDisplayedRoom}">
+                                        <TextBlock Text="{Binding PotSummary}" Foreground="{StaticResource GoldText}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                        <WrapPanel>
+                                            <Button Content="上线罐子" Style="{StaticResource BtnGhost}" Command="{Binding PotOnlineCommand}"
+                                                    Visibility="{Binding CanRegisterPot, Converter={StaticResource BoolToVis}}" Padding="12,5" Margin="0,0,8,0"/>
+                                            <Button Content="一键罐子" Style="{StaticResource BtnGhost}" Command="{Binding QuickPotCommand}" Padding="12,5"
+                                                    ToolTip="勾选在线主号，自动安排提供世界的小号"/>
+                                        </WrapPanel>
+                                    </StackPanel>
                                     <Grid x:Name="QuickCommandsGrid" IsEnabled="{Binding CanOperateDisplayedRoom}">
                                         <Grid.Style>
                                             <Style TargetType="Grid">
                                                 <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsPotRoom}" Value="True">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                    </DataTrigger>
                                                     <DataTrigger Binding="{Binding IsArtifactsPurchaseRoom}" Value="True">
                                                         <Setter Property="Visibility" Value="Collapsed"/>
                                                     </DataTrigger>
@@ -1936,20 +2074,32 @@
                                         </Grid.ColumnDefinitions>
                                         <Button Content="一键团购" Style="{StaticResource BtnGhost}" Command="{Binding QuickPurchaseCommand}"
                                                 Padding="8,5" Margin="0,0,4,0" ToolTip="安排勾选且在线的主号"/>
-                                        <ItemsControl Grid.Column="1" ItemsSource="{Binding PurchaseMainShortcuts}">
-                                            <ItemsControl.ItemsPanel>
-                                                <ItemsPanelTemplate><UniformGrid Columns="4"/></ItemsPanelTemplate>
-                                            </ItemsControl.ItemsPanel>
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Button Style="{StaticResource BtnGhost}" Command="{Binding DataContext.QuickPurchaseCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                            CommandParameter="{Binding Uid}" IsEnabled="{Binding Online}" Padding="8,5" Margin="4,0"
-                                                            ToolTip="{Binding Name}" ToolTipService.ShowOnDisabled="True" AutomationProperties.Name="{Binding Name}">
-                                                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
-                                                    </Button>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
+                                        <ScrollViewer Grid.Column="1" MaxHeight="112" VerticalScrollBarVisibility="Auto" Style="{StaticResource GoldScrollViewer}">
+                                            <ItemsControl x:Name="PurchaseMainShortcutsControl" ItemsSource="{Binding PurchaseMainShortcuts}">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate><UniformGrid Columns="4"/></ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Button Command="{Binding DataContext.QuickPurchaseCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                CommandParameter="{Binding Uid}" IsEnabled="{Binding Online}" Padding="8,5" Margin="4,1"
+                                                                ToolTip="{Binding Name}" ToolTipService.ShowOnDisabled="True" AutomationProperties.Name="{Binding Name}">
+                                                            <Button.Style>
+                                                                <Style TargetType="Button" BasedOn="{StaticResource BtnGhost}">
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding Online}" Value="False">
+                                                                            <Setter Property="Opacity" Value="0.45"/>
+                                                                            <Setter Property="Cursor" Value="Arrow"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Button.Style>
+                                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
+                                                        </Button>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
                                     </Grid>
                                 </StackPanel>
                             </Border>

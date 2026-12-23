@@ -14,8 +14,9 @@ public sealed partial class TaskCenterHost
         if (policy.SpecifiedTaskType != "workflow" || policy.SpecifiedWorkflowId != snapshot.Document.WorkflowId
             || policy.SpecifiedStartMode is not ("beginning" or "node"))
             throw new CommandExecutor.CompletionStartException("invalid_request", "计划表完成动作缺少明确的目标或起点");
-        if (string.IsNullOrWhiteSpace(policy.SpecifiedConfigRevision) || policy.SpecifiedConfigRevision != snapshot.Revision)
-            throw new CommandExecutor.CompletionStartException("configuration_revision_mismatch", "计划表已改变，请重新选择起点");
+        // 绑定保存的是计划表和节点的稳定 ID。首次启动按当前结构定位，创建运行后由运行记录固定版本。
+        if (string.IsNullOrWhiteSpace(policy.SpecifiedConfigRevision) || string.IsNullOrWhiteSpace(snapshot.Revision))
+            throw new CommandExecutor.CompletionStartException("configuration_revision_mismatch", "计划表版本尚未确认");
         var plan = new WorkflowPlan(snapshot.Document);
         // The structural entry accounts for composition and lanes; storage order is not the head.
         var nodeId = policy.SpecifiedStartMode == "beginning" ? plan.FirstOccurrence()?.NodeId : policy.SpecifiedStartTaskId;
@@ -40,7 +41,9 @@ public sealed partial class TaskCenterHost
         if (run is null && (batch.PolicyStartAttempted || batch.PolicyExecution?.WorkflowRunId is not null))
             throw new IOException("原完成动作运行记录暂不可读，保留原 runId，不新建另一运行");
         if (run is not null && (run.WorkflowId != batch.Policy?.SpecifiedWorkflowId
-            || run.WorkflowRevision != batch.Policy.SpecifiedConfigRevision
+            || string.IsNullOrWhiteSpace(run.WorkflowRevision)
+            || !run.Handoffs.Any(h => h.IntentKey == batch.PolicyRequestKey && h.ExecutionId == batch.BatchId
+                && h.StepId == "post-hoeing" && h.Mode == StartupHandoffModes.Start)
             || run.StopAuthority?.Epoch != WorkflowStopAuthority.Epoch(batch.ExecutionEpoch)
             || run.StopAuthority?.Version != batch.StateContinuationStopVersion
             || run.StopAuthority?.IntentId != batch.PolicyRequestKey
@@ -259,12 +262,14 @@ public sealed partial class TaskCenterHost
                 || _reservedWorkflows.Contains(run.WorkflowId) || !HasOriginalAdmissionMapping(run)) return false;
         RequireCompletionWorkflowAuthority(batch, ct);
         await ext.EnsureCoordinatedRecoveryStopAsync(batch, ct).ConfigureAwait(false);
-        var stop = await ext.ReadStateContinuationStopVersionAsync(replacement, ct).ConfigureAwait(false);
-        if (stop is null) return false;
-        if (stop != 0) { batch.Cancel(); throw new BgiStateContinuationStoppedException("后继进程已有明确停止，原完成动作不续跑"); }
+        var fence = await ext.ReadStateContinuationStopFenceAsync(replacement, ct).ConfigureAwait(false);
+        if (fence is null || !ViewModels.CoordinatedBatchLoop.SameEpoch(replacement, ext.ServerEpoch)) return false;
+        var stop = batch.ConfirmRecoveryStopFence(replacement, fence, CommandExecutor.ProbeOriginalBgiProcess);
+        if (fence.LastManualStopTimestamp >= source.IntentTimestamp || fence.PreviousPurchaseStopTimestamp >= source.IntentTimestamp)
+        { batch.Cancel(); throw new BgiStateContinuationStoppedException("原完成动作已被更新的人工停止撤销"); }
         var snapshot = _workflows.LoadSnapshot(run.WorkflowId);
         if (snapshot.Revision != run.WorkflowRevision) return false;
-        if (!_runs.AppendCompletionWorkflowProcessContinuation(run.RunId, batch, previous, replacement, out var retained)
+        if (!_runs.AppendCompletionWorkflowProcessContinuation(run.RunId, batch, previous, replacement, stop, out var retained)
             || retained is null) return false;
         var handedToDriver = false;
         try

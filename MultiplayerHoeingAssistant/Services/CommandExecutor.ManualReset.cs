@@ -31,7 +31,7 @@ public partial class CommandExecutor
     };
 
     private async Task<CommandResult> ForceResetExecutionCoreAsync(Action<string>? log,
-        Func<DateTime, CancellationToken, Task>? probeExternalLink)
+        Func<DateTime, CancellationToken, Task>? probeExternalLink, bool confirmRebuilt)
     {
         // 人工重置独立于普通接管/恢复串行锁；旧操作卡住也不能挡住物理复位。
         if (!await _manualResetGate.WaitAsync(0).ConfigureAwait(false)) return ResetInProgress();
@@ -44,26 +44,39 @@ public partial class CommandExecutor
                 Interlocked.Exchange(ref _resetInProgress, 1);
                 Interlocked.Increment(ref _resetVersion);
                 stopVersion = Interlocked.Increment(ref _allStopVersion);
-                oldEpoch = _takeoverEpoch ?? _externalClientProvider?.Invoke()?.ServerEpoch;
+                oldEpoch = confirmRebuilt ? null : _takeoverEpoch ?? _externalClientProvider?.Invoke()?.ServerEpoch;
                 Interlocked.Exchange(ref _resumeRetryInFlight, 0);
             }
 
-            if (_monitor is null && ResetProcessOverrideForTest is null)
-                return new() { ErrorCode = "monitor_unavailable", Message = "BGI 进程监控器不可用，未执行全局重置" };
-
-            _monitor?.HoldAutomaticRestartForUserStop();
-            log?.Invoke("[状态重置] 正在撤销旧启动与恢复，重建本会话 BGI 执行环境");
-            var restarted = await (ResetProcessOverrideForTest?.Invoke()
-                ?? _monitor.RestartBgiControlledAsync(null, "状态重置全局复位")).ConfigureAwait(false);
-            if (!restarted)
-                return new() { ErrorCode = "bgi_reset_failed", Message = "BGI 未能完成受控重建，未确认旧执行已退出" };
-
-            // 受控重建已经确认旧进程退出。只在这个物理边界之后废弃旧票据。
-            lock (_resetStateGate)
+            // 重建已完成但迟迟未读到就绪时，只继续确认现有进程，不反复终止它。
+            if (!confirmRebuilt)
             {
-                _takeoverTicket = null;
-                _takeoverEpoch = null;
-                if (_externalClientProvider?.Invoke() is { } ext) ext.TakeoverTicket = null;
+                if (_monitor is null && ResetProcessOverrideForTest is null)
+                    return new() { ErrorCode = "monitor_unavailable", Message = "BGI 进程监控器不可用，未执行全局重置" };
+
+                _monitor?.HoldAutomaticRestartForUserStop();
+                log?.Invoke("[状态重置] 正在撤销旧启动与恢复，重建本会话 BGI 执行环境");
+                var restarted = await (ResetProcessOverrideForTest?.Invoke()
+                    ?? _monitor!.RestartBgiControlledAsync(null, "状态重置全局复位")).ConfigureAwait(false);
+                if (!restarted)
+                    return new() { ErrorCode = "bgi_reset_failed", Message = "BGI 未能完成受控重建，未确认旧执行已退出" };
+
+                // 受控重建已经确认旧进程退出。只在这个物理边界之后废弃旧票据。
+                lock (_resetStateGate)
+                {
+                    _takeoverTicket = null;
+                    _takeoverEpoch = null;
+                    if (_externalClientProvider?.Invoke() is { } ext) ext.TakeoverTicket = null;
+                }
+            }
+
+            else if ((_monitor != null || TaskStartBgiLaunchOverride != null) && ProbeCurrentSessionBgiPresence() == false)
+            {
+                // 新进程可能在冷启动期间退出。只补启动，不再次重建，更不能停止替换进程。
+                if (stopVersion != Volatile.Read(ref _allStopVersion) || _monitor?.IsAutomaticRestartHeld == true)
+                    return new() { Status = "cancelled", ErrorCode = "cancelled_user", Message = "已收到新的停止，取消团购复位补启动" };
+                if (!(TaskStartBgiLaunchOverride?.Invoke() ?? _monitor!.RestartBgi()))
+                    return new() { ErrorCode = "bgi_reset_not_ready", Message = "复位后的 BGI 暂未启动，将继续恢复" };
             }
 
             // 直接等可信任务快照；不再先串行等待 config.list，再追加一轮空闲轮询。
@@ -88,7 +101,7 @@ public partial class CommandExecutor
                         if (IsResetLinkReady(response.Data))
                         {
                             log?.Invoke("[状态重置] 新 BGI 已就绪，任务槽、待执行队列和旧接管现场均已清空");
-                            return new() { Status = "success", ErrorCode = "global_reset_complete",
+                            return new() { Status = "success", ErrorCode = "global_reset_complete", RawData = response.Data,
                                 Message = "本机会话全部 BGI 任务已停止、队列与旧恢复现场已清空，可以重新启动联机" };
                         }
                         // 冷启动前的普通探测可能仍在退避。仅对已确认的新进程主动探测，
@@ -105,9 +118,10 @@ public partial class CommandExecutor
                 catch (Exception) { /* 冷启动期间的断流仍由同一个就绪期限覆盖。 */ }
 
                 remaining = timeout - clock.Elapsed;
-                if (remaining > TimeSpan.Zero)
-                    await Task.Delay(remaining < TimeSpan.FromMilliseconds(250) ? remaining : TimeSpan.FromMilliseconds(250))
-                        .ConfigureAwait(false);
+                // 不足 1 ms 时延时会退化为零，也不够下一次最短 IPC 超时，避免到期前反复探测。
+                if (remaining < TimeSpan.FromMilliseconds(1)) break;
+                await Task.Delay(remaining < TimeSpan.FromMilliseconds(250) ? remaining : TimeSpan.FromMilliseconds(250))
+                    .ConfigureAwait(false);
             }
 
             return new() { ErrorCode = "bgi_reset_not_ready", Message = "BGI 已重建，但尚未确认新执行环境就绪且全部队列、接管现场为空" };

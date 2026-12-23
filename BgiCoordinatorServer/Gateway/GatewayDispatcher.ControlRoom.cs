@@ -55,12 +55,23 @@ public sealed partial class GatewayDispatcher
             await _ops.ReadyControlRoomAsync(ctx, Get<Models.ControlStatus>(env, "status"));
         _commands[GatewayProtocol.Names.ControlLeaveRoom] = async (env, ctx) =>
             await _ops.LeaveControlRoomAsync(ctx, GetString(env, "roomCode", env.RoomCode ?? ""),
-                withdrawOnlineIntent: GetBool(env, "withdrawOnlineIntent"), bgiPrioritySwitch: GetBool(env, "bgiPrioritySwitch"));
+                withdrawOnlineIntent: GetBool(env, "withdrawOnlineIntent"), bgiPrioritySwitch: GetBool(env, "bgiPrioritySwitch"),
+                purchaseCompletionGeneration: GetInt(env, "purchaseCompletionGeneration"));
         _commands[GatewayProtocol.Names.ControlRoomSnapshot] = _queries[GatewayProtocol.Names.ControlRoomSnapshot]
             = async (env, ctx) => await _ops.GetControlRoomSnapshotAsync(ctx, GetString(env, "roomCode", env.RoomCode ?? ""));
         _commands[GatewayProtocol.Names.ControlRoomAccess] = _queries[GatewayProtocol.Names.ControlRoomAccess]
             = (env, _) => Task.FromResult<object?>(_ops.GetControlRoomAccess(GetString(env, "roomCode", env.RoomCode ?? ""),
                 GetString(env, "password"), GetString(env, "playerUid")));
+
+        _commands[Models.MemberAvatarCatalog.SetOperation] = async (env, ctx) =>
+        {
+            if (!_tracker.TryGet(ctx.ConnectionId, out var hello) || hello?.ClientKind != "assistant")
+                return new Models.ControlRoomResult(false, "请通过 PC 助手更换头像");
+            if (env.Payload?["id"] is not System.Text.Json.Nodes.JsonValue idNode || !idNode.TryGetValue<string>(out var id) || id is null)
+                return new Models.ControlRoomResult(false, "未指定头像，未执行修改");
+            return await _ops.SetMemberAvatarAsync(ctx, GetString(env, "roomCode", env.RoomCode ?? ""),
+                GetString(env, "targetUid"), id, Get<byte[]>(env, "pixels"), Get<string>(env, "ring"));
+        };
 
         _commands[GatewayProtocol.Names.ControlSendCommand] = async (env, ctx) =>
         {
@@ -108,6 +119,11 @@ public sealed partial class GatewayDispatcher
                     GetString(env, "quickCommandKey"),
                     Get<Dictionary<string, Services.CoordinatedCompletionAction>>(env, "confirmedCompletionActions"));
             }
+            catch (InvalidOperationException ex) when (ex.Message is "hoeing_room_type_pot" or "participant_pot_active")
+            {
+                return new { error = new { code = GatewayProtocol.ErrorCodes.BadRequest, message = ex.Message == "hoeing_room_type_pot"
+                    ? "当前为罐子房间，请使用上线罐子或一键罐子。" : "所选成员仍有罐子任务正在执行或收尾。" } };
+            }
             catch (InvalidOperationException ex) when (ex.Message == "hoeing_room_type_purchase")
             {
                 return new { error = new { code = GatewayProtocol.ErrorCodes.BadRequest, message = "当前为团购房间，请使用团购上线或快捷指令。" } };
@@ -142,10 +158,20 @@ public sealed partial class GatewayDispatcher
             _ops.CurrentCoordinatedBatch(ctx, GetString(env, "batchId")));
 
         _commands[GatewayProtocol.Names.ControlBatchUpdate] = async (env, ctx) =>
-            await _ops.UpdateCoordinatedBatchAsync(ctx, GetInt(env, "generation"), GetString(env, "token") ?? "",
-                GetString(env, "batchId") ?? "", GetString(env, "layout") ?? "",
-                GetInt(env, "index"), GetInt(env, "attempt"), GetString(env, "result") ?? "",
-                GetString(env, "stage"), GetString(env, "reason"));
+        {
+            try
+            {
+                return await _ops.UpdateCoordinatedBatchAsync(ctx, GetInt(env, "generation"), GetString(env, "token") ?? "",
+                    GetString(env, "batchId") ?? "", GetString(env, "layout") ?? "",
+                    GetInt(env, "index"), GetInt(env, "attempt"), GetString(env, "result") ?? "",
+                    GetString(env, "stage"), GetString(env, "reason"), GetBool(env, "restartEligible"),
+                    GetString(env, "restartProof"), GetString(env, "restartEvidence"));
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "batch_restart_waiting")
+            {
+                return new { error = new { code = ex.Message, message = "等待原队伍确认锄地中断" } };
+            }
+        };
 
         _commands[GatewayProtocol.Names.ControlBatchReset] = async (env, ctx) =>
         {
@@ -160,7 +186,7 @@ public sealed partial class GatewayDispatcher
                     GetString(env, "resetId") ?? "",
                     GetStringList(env, "targetUids") ?? [],
                     expectedGeneration,
-                    GetString(env, "expectedBatchId"));
+                    GetString(env, "expectedBatchId"), GetBool(env, "onlineAfterReset"));
             }
             catch (InvalidOperationException ex)
             {
@@ -179,7 +205,9 @@ public sealed partial class GatewayDispatcher
 
         _queries[GatewayProtocol.Names.ControlOnlineReceipt] = (env, ctx) => Task.FromResult<object?>(new
         {
-            accepted = _ops.HasOnlineReceipt(ctx, GetString(env, "roomCode"), GetInt(env, "generation"))
+            accepted = _ops.HasOnlineReceipt(ctx, GetString(env, "roomCode"), GetInt(env, "generation")),
+            recoverableState = _ops.ReadRecoverableOnlineState(ctx, GetString(env, "roomCode"), GetInt(env, "generation")),
+            recoveryEpoch = _ops.RecoverableOnlineEpoch
         });
 
         _commands[GatewayProtocol.Names.ControlReportOnlineEvent] = async (env, ctx) =>
@@ -187,12 +215,18 @@ public sealed partial class GatewayDispatcher
             if (env.Payload?.ContainsKey("expectedConnectionId") == true && GetString(env, "expectedConnectionId") != ctx.ConnectionId)
                 return new Models.ControlRoomResult(false, "原上线连接已变化");
             return await _ops.ReportOnlineEventAsync(ctx, GetInt(env, "generation"),
-                GetBool(env, "isOnlineReady"), GetString(env, "roomCode", env.RoomCode ?? ""));
+                GetBool(env, "isOnlineReady"), GetString(env, "roomCode", env.RoomCode ?? ""), GetBool(env, "recoverableIntent"),
+                GetLong(env, "intentAgeMilliseconds", -1));
         };
 
         _commands["control.holderLaunch"] = (env, ctx) => Task.FromResult<object?>(
             Get<Mistletoe.Shared.HolderLaunchRoomRequest>(env, "request") is { } launch
                 ? _ops.ManageHolderLaunch(ctx, launch) : new Mistletoe.Shared.HolderLaunchRoomReply(Accepted: false));
+
+        _commands["control.pot.settings"] = (env, _) => Task.FromResult<object?>(
+            _ops.ManagePotSettings(Get<Mistletoe.Shared.PotSettingsRequest>(env, "request")));
+        _commands["control.pot.sync"] = (env, ctx) => Task.FromResult<object?>(
+            _ops.SyncPot(ctx, Get<Mistletoe.Shared.PotSyncRequest>(env, "request")));
 
         _commands["control.artifactsPurchase.sync"] = (env, ctx) => Task.FromResult<object?>(
             Get<Mistletoe.Shared.PurchaseSyncRequest>(env, "request") is { } request

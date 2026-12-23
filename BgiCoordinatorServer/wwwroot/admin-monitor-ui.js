@@ -147,24 +147,43 @@ function route(room) {
   return `第 ${min}${min === max ? '' : '–' + max} / ${room.totalRoutes} 条`;
 }
 function isPurchaseRoom(room) { return room.purpose === 'purchase'; }
-function purposeLabel(room) { return isPurchaseRoom(room) ? '狗粮团购' : room.purpose === 'unknown' ? '用途未确认' : '联机锄地'; }
+function potState(room) {
+  return room.pot?.active ? pill('罐子执行中', 'running') : pill(room.pot ? '罐子 · 空闲' : '罐子 · 状态待确认');
+}
+function purposeLabel(room) { return room.purpose === 'pot' ? '罐子' : isPurchaseRoom(room) ? '狗粮团购' : room.purpose === 'unknown' ? '用途未确认' : '联机锄地'; }
 function hasPurchaseBatch(room) { return Boolean(room.purchase?.batchId); }
 function purchaseActive(room) { return hasPurchaseBatch(room) && !room.purchase.ended; }
 function liveRoomActive(entry) {
   return entry.type === 'game' ? entry.room.status === 'started' :
+    entry.room.purpose === 'pot' ? Boolean(entry.room.pot?.active) :
     isPurchaseRoom(entry.room) ? purchaseActive(entry.room) : entry.room.autoHoeingRunning;
 }
 const purchaseStateLabels = {
   Waiting: '轮候/待上线', Preparing: '准备团购', Gathering: '集合', Collecting: '团购采集中',
   Finishing: '独立收尾', Ending: '结清处理中', Succeeded: '已完成', Partial: '部分完成', Failed: '异常失败',
   SkippedWholesaleB: '无需团购（批发B）', NotExecuted: '未执行', Cancelled: '已取消',
-  Reserved: '本轮预留', Positioned: '实际到位', Recovering: '恢复占位', Releasing: '退队/释放中', Released: '本轮已释放',
-  waiting: '等待服务', offline: '未报名/已撤回', idle: '尚未开始'
+  Reserved: '本轮预留', Positioning: '正在站位', Positioned: '实际到位', Recovering: '恢复占位', Releasing: '退队/释放中', Released: '本轮已释放',
+  Deferred: '顺延待补轮', waiting: '等待服务', offline: '未报名/已撤回', idle: '待命'
 };
 function purchaseRoleText(member) { return member?.role === 'main' ? '主号' : member?.role === 'holder' ? '占位小号' : '角色待确认'; }
-function purchaseStateText(member) { return purchaseStateLabels[member?.state] || '状态待确认'; }
+function purchaseStateText(member) {
+  if (member?.role === 'main') {
+    if (member.participating === false && member.state !== 'idle') return '本次未参与';
+    if (member.state === 'Waiting' && member.registered != null) return member.registered ? '已登记排队' : '等待登记';
+  }
+  return purchaseStateLabels[member?.state] || '状态待确认';
+}
+function purchaseLiveState(member) {
+  const current = member.purchaseReadiness;
+  if (!current) return purchaseStateText(member.purchase);
+  if (current === 'ready') return member.online ? '已报名待命' : '等待重连';
+  return ({ resetPending: '等待执行重置', releasePending: '等待原轮释放', awaitingOnline: '等待上线确认',
+    withdrawn: '未报名/已撤回', disconnected: '等待重连', idle: '待报名', completionPending: '等待执行收尾' })[current] || '状态待确认';
+}
 function purchaseReasonText(reason) {
-  return ({ wholesale_extra_b: '当天批发采用收尾额外B', manual_stop: '人工停止',
+  return ({ wholesale_extra_b: '当天批发采用收尾额外B', manual_stop: '人工停止', manual_reset: '人工重置',
+    manual_work_priority: '已让位给新的人工任务', host_preparation_timeout: '主号准备超时',
+    holder_left_before_main_arrived: '主号到达前占位小号已离队',
     holders_preparation_timeout: '等待小号准备超时', gathering_recovery_timeout: '集合恢复超时',
     final_online_wait_timeout: '最后等待主号上线超时', region_invalid: '部分占位区域不可用' })[reason] || reason || '';
 }
@@ -178,7 +197,8 @@ function purchaseMemberNotes(member) {
 }
 function purchaseRoomState(room) {
   if (!hasPurchaseBatch(room)) return ['团购批次待上报', 'waiting'];
-  if (room.purchase.ended) return ['批次已结清', 'finished'];
+  if (room.purchase.ended) return [isPurchaseRoom(room) ? '上一批已结清' : '批次已结清', 'finished'];
+  if (room.purchase.activeRounds?.length > 1) return [`${room.purchase.activeRounds.length} 组服务中`, 'running'];
   if (room.purchase.waitReason) return ['团购等待', 'waiting'];
   if (room.purchase.currentHostUid) return ['占位组服务中', 'running'];
   if (room.purchase.members.some(member => member.state === 'Finishing')) return ['独立收尾中', 'running'];
@@ -187,10 +207,20 @@ function purchaseRoomState(room) {
 function purchaseSummaryText(room) {
   const s = room.purchaseSummary;
   if (!s) return '暂无团购批次';
-  return `主号结清 ${s.settledCount} / ${s.mainCount} · 实际完成 ${s.completedCount} · 批发B跳过 ${s.skippedCount} · 异常/未执行 ${s.abnormalCount} · 取消 ${s.cancelledCount} · 未结清 ${s.pendingCount}`;
+  const scope = isPurchaseRoom(room) && room.purchase?.ended ? '上一批 · ' : '';
+  // 旧协调服没有本批参与分母，不把全房人数标成本批已选人数。
+  if (s.roomMainCount == null) return `${scope}主号结清 ${s.settledCount} / ${s.mainCount} · 实际完成 ${s.completedCount} · 批发B跳过 ${s.skippedCount} · 异常/未执行 ${s.abnormalCount} · 取消 ${s.cancelledCount} · 未结清 ${s.pendingCount}`;
+  const abnormal = s.notExecutedCount == null ? `异常/未执行 ${s.abnormalCount}` :
+    `部分完成 ${s.partialCount} · 失败 ${s.failedCount} · 未执行 ${s.notExecutedCount}`;
+  const requested = room.purchase?.members?.filter(m => m.completionActionRequested).length || 0;
+  const followup = requested ? ` · 后动作已请求 ${requested} 人，实际完成待确认` : '';
+  return `${scope}房间主号 ${s.roomMainCount ?? s.mainCount} · 本批参与 ${s.mainCount} · 已结清 ${s.settledCount} · 未结清 ${s.pendingCount} · 采集成功 ${s.completedCount} · 批发B跳过 ${s.skippedCount} · ${abnormal} · 取消 ${s.cancelledCount}${followup}`;
 }
 function purchaseHostText(room) {
   if (!hasPurchaseBatch(room)) return '';
+  const rounds = room.purchase.activeRounds;
+  if (rounds?.length && (rounds.length > 1 || room.purchase.members.filter(m => m.role === 'holder').length > 3))
+    return rounds.map(r => `主号 ${r.mainUid} · 占位 ${r.holderUids.join('、')}`).join('；');
   const uid = room.purchase.currentHostUid;
   if (!uid) return '占位组：当前无当班主号';
   const name = room.members.find(member => member.uid === uid)?.name;
@@ -214,7 +244,7 @@ function memberSummary(members, purchase = false) {
   const list = node('div', 'member-summary');
   for (const m of members || []) {
     const state = m.reconnecting ? 'reconnecting' : m.online ? '' : 'offline';
-    const role = purchase ? ` · ${purchaseRoleText(m.purchase)} · ${purchaseStateText(m.purchase)}` : '';
+    const role = purchase ? ` · ${purchaseRoleText(m.purchase)} · ${purchaseLiveState(m)}` : '';
     list.append(node('span', 'member-chip ' + state, (m.name || m.uid || '未命名') + role +
       (m.reconnecting ? '（重连中）' : m.online ? '' : '（离线）')));
   }
@@ -252,7 +282,7 @@ function memberTable(members, game, totalRoutes) {
   }
   table.append(thead, body); wrap.append(table); return wrap;
 }
-function purchaseMemberTable(members) {
+function purchaseMemberTable(members, ended) {
   const wrap = node('div', 'table-wrap'), table = node('table', 'member-table'), head = node('tr'), thead = node('thead'), body = node('tbody');
   for (const text of ['成员', '连接', '团购角色', '团购状态', '当前本机任务', '最近心跳']) {
     const th = node('th', '', text); th.scope = 'col'; head.append(th);
@@ -261,8 +291,13 @@ function purchaseMemberTable(members) {
   for (const m of members) {
     const row = node('tr'), name = node('td'), state = node('td');
     name.append(cell(m.name || m.uid || '未命名', 'UID ' + (m.uid || '未上报')));
-    state.append(node('div', 'value', purchaseStateText(m.purchase)));
-    for (const note of purchaseMemberNotes(m.purchase)) state.append(node('span', 'sub', note));
+    state.append(node('div', 'value', purchaseLiveState(m)));
+    if (ended && m.purchaseReadiness) {
+      if (m.purchase?.role === 'main' && m.purchase.state !== 'idle')
+        state.append(node('span', 'sub', '上一批：' + [purchaseStateText(m.purchase), ...purchaseMemberNotes(m.purchase)].join(' · ')));
+    } else {
+      for (const note of purchaseMemberNotes(m.purchase)) state.append(node('span', 'sub', note));
+    }
     row.append(name, node('td', '', m.online ? '在线' : '离线'), node('td', '', purchaseRoleText(m.purchase)), state,
       node('td', '', currentTaskText(m)), node('td', '', heartbeat(m.lastHeartbeatUtc)));
     body.append(row);
@@ -279,7 +314,7 @@ function purchaseBatchDetails(room, historical = false) {
   section.append(node('div', 'batch-code', '批次 ID：' + p.batchId));
   if (p.batchStartedAtUtc) section.append(node('p', 'history-note', '批次开始：' + new Date(p.batchStartedAtUtc).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })));
   if (p.batchEndedAtUtc) section.append(node('p', 'history-note', '批次结清：' + new Date(p.batchEndedAtUtc).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })));
-  if (p.currentRoundId) section.append(node('div', 'batch-code', '当前轮次 ID：' + p.currentRoundId));
+  if (p.currentRoundId) section.append(node('div', 'batch-code', '当前轮次 ID：' + (p.activeRounds?.map(r => r.roundId).join('、') || p.currentRoundId)));
   if (historical) {
     section.append(node('p', 'history-note', purchaseSummaryText(room)));
     for (const state of p.members) {
@@ -343,7 +378,8 @@ function entryMatches(entry, query) {
   if (entry.type === 'history') return !query || matches(r.code, query) || r.worlds.some(w => [w.code, w.batchId, w.hostName, w.hostUid].some(v => matches(v, query))) ||
     r.hoeing.runs.some(run => matches(run.id, query) || run.members.some(m => matches(m.name, query) || matches(m.uid, query)));
   if (entry.type === 'purchase-history') return !query || matches(r.code, query) || r.batches.some(batch =>
-    matches(batch.view.batchId, query) || matches(batch.view.currentRoundId, query) || batch.view.members.some(m => matches(m.uid, query)));
+    matches(batch.view.batchId, query) || matches(batch.view.currentRoundId, query) || batch.view.members.some(m => matches(m.uid, query)) ||
+    batch.previousMains?.some(m => matches(m.uid, query)));
   return !query || matches(r.code, query) || matches(r.note, query) || matches(r.hostName, query) || matches(r.purchase?.batchId, query) ||
     r.members.some(m => matches(m.name, query) || matches(m.uid, query)) ||
     !!r.purchase?.members?.some(m => matches(m.uid, query));
@@ -353,7 +389,8 @@ function liveFilter(entry) {
   const type = $('roomType').value, filter = $('filter').value, r = entry.room;
   const purchase = entry.type === 'control' && isPurchaseRoom(r);
   if (type === 'purchase') { if (!purchase) return false; }
-  else if (type === 'hoeing') { if (purchase || r.purpose === 'unknown') return false; }
+  else if (type === 'pot') { if (r.purpose !== 'pot') return false; }
+  else if (type === 'hoeing') { if (purchase || r.purpose === 'pot' || r.purpose === 'unknown') return false; }
   else if (type !== 'all' && entry.type !== type) return false;
   return filter === 'all' || filter === 'connected' && r.onlineCount > 0 || filter === 'disconnected' && r.onlineCount === 0 ||
     filter === 'started' && !purchase && (entry.type === 'control' ? r.autoHoeingRunning : r.status === 'started') ||
@@ -376,7 +413,8 @@ function option(entry) {
   button.setAttribute('aria-pressed', String(selected[view] === entry.key));
   const top = node('div', 'room-option-top'); top.append(node('strong', entry.type === 'unlinked' ? '' : 'mono', entry.code)); const r = entry.room;
   if (entry.type === 'control') {
-    if (isPurchaseRoom(r)) top.append(pill(...purchaseRoomState(r)));
+    if (r.purpose === 'pot') top.append(potState(r));
+    else if (isPurchaseRoom(r)) top.append(pill(...purchaseRoomState(r)));
     else top.append(pill(r.autoHoeingRunning ? '锄地中' : r.onlineCount ? '已连接' : '无人在线', r.onlineCount ? 'connected' : 'disconnected'));
   }
   else if (entry.type === 'game') top.append(pill(labels[r.status] || '未知', r.status));
@@ -448,14 +486,14 @@ function renderOverview() {
     const card = node('article', 'overview-card' + (running ? ' running' : ''));
     card.dataset.key = entry.key;
     const top = node('div', 'overview-card-top');
-    top.append(roomCodeTitle('h3', r, !game), purchase ? pill(...purchaseRoomState(r)) : pill(game ? (labels[r.status] || '未知') : running ? '锄地中' :
+    top.append(roomCodeTitle('h3', r, !game), r.purpose === 'pot' ? potState(r) : purchase ? pill(...purchaseRoomState(r)) : pill(game ? (labels[r.status] || '未知') : running ? '锄地中' :
       r.onlineCount ? (r.purpose === 'unknown' ? '在线 · 用途未确认' : '在线 · 未锄地') : '无人在线', game ? r.status : running ? 'running' : r.onlineCount ? '' : 'disconnected'));
     const meta = node('div', 'overview-card-meta');
     meta.append(node('span', 'history-note', `${game ? '世界房间' : '助手房间 · ' + purposeLabel(r)} · 在线 ${r.onlineCount} / ${r.memberCount}`));
     if (!game) meta.append(roomNoteButton(r, true));
     card.append(top, meta);
     card.append(memberSummary(r.members, purchase), node('div', 'history-note', game ?
-      (r.worldRound ? `世界轮次 ${r.worldRound} · ` : '') + `线路 ${route(r)}` : purchase ? purchaseSummaryText(r) : cardHoeing(r.todayHoeing)));
+      (r.worldRound ? `世界轮次 ${r.worldRound} · ` : '') + `线路 ${route(r)}` : r.purpose === 'pot' ? (r.pot?.summary || '等待罐子房间状态') : purchase ? purchaseSummaryText(r) : cardHoeing(r.todayHoeing)));
     if (purchase) {
       const host = purchaseHostText(r), wait = purchaseWaitText(r);
       if (host) card.append(node('div', 'history-note', host));
@@ -525,7 +563,7 @@ function revealSelection() {
 }
 function renderLive(panel, entry) {
   const room = entry.room, game = entry.type === 'game', purchase = !game && isPurchaseRoom(room), top = node('div', 'detail-top'), title = node('div'), buttons = node('div', 'detail-actions');
-  const state = purchase ? pill(...purchaseRoomState(room)) : pill(game ? (labels[room.status] || '未知') : room.autoHoeingRunning ? '有成员锄地中' :
+  const state = room.purpose === 'pot' ? potState(room) : purchase ? pill(...purchaseRoomState(room)) : pill(game ? (labels[room.status] || '未知') : room.autoHoeingRunning ? '有成员锄地中' :
     room.onlineCount ? '已连接' : '无人在线', game ? room.status : room.onlineCount ? 'connected' : 'disconnected'), titleRow = node('div', 'detail-title');
   titleRow.append(roomCodeTitle('h2', room, !game), state);
   title.append(node('div', 'detail-eyebrow', game ? '当前游戏世界房间' : '当前助手房间 · ' + purposeLabel(room)), titleRow);
@@ -538,6 +576,14 @@ function renderLive(panel, entry) {
     else buttons.append(action('历史与日志', () => showHistoryFor(room.code), 'button compact'));
   }
   top.append(title, buttons); panel.append(top);
+  if (!game && room.purpose === 'pot') {
+    panel.append(node('p', 'history-note', room.pot?.summary || '等待罐子房间状态'), heading('罐子成员'));
+    for (const member of room.pot?.members || []) {
+      const player = room.members.find(m => m.uid === member.uid);
+      const role = member.holder ? '小号 · 仅组队' : `主号 · 本次完成 ${member.completed} · 今日参与 ${member.usedToday}/6`;
+      panel.append(node('p', 'history-note', `${player?.name || member.uid} · ${role} · ${member.worldState} · ${member.status}`));
+    }
+  }
   if (purchase) {
     panel.append(summaryLine([`在线 ${room.onlineCount} / ${room.memberCount}`, `最近状态 ${heartbeat(room.lastHeartbeatUtc)}`]),
       node('p', 'history-note', purchaseSummaryText(room)));
@@ -545,7 +591,7 @@ function renderLive(panel, entry) {
     if (host) panel.append(node('p', 'history-note', host));
     if (wait) panel.append(node('p', 'history-note', wait));
     panel.append(memberSummary(room.members, true), heading('团购角色、个人状态与本机任务'));
-    if (room.members.length) panel.append(purchaseMemberTable(room.members));
+    if (room.members.length) panel.append(purchaseMemberTable(room.members, room.purchase?.ended));
     else panel.append(node('p', 'history-note', '暂无已保存的成员信息。'));
     panel.append(heading('团购批次与日志'), purchaseBatchDetails(room));
     if (room.todayHoeing?.runs?.length) panel.append(heading('今日锄地记录（独立历史）', action('查看锄地历史', () => showHistoryFor(room.code), 'text-button')),
@@ -601,7 +647,18 @@ function renderPurchaseHistory(panel, room) {
     first.append(node('strong', '', '团购批次'), pill(...purchaseRoomState(viewRoom)));
     summary.append(first, node('div', 'history-note', `开始 ${AdminHoeingHistory.time(batch.view.batchStartedAtUtc, date)} · ${batch.endedAtUtc ? '结清 ' + AdminHoeingHistory.time(batch.endedAtUtc, date) : '当前未结清'}`));
     summary.append(node('div', 'history-note', purchaseSummaryText(viewRoom)));
-    body.append(purchaseBatchDetails(viewRoom, true), purchaseHistoryLogButton(room.code, date, batch));
+    body.append(purchaseBatchDetails(viewRoom, true));
+    if (batch.previousMains?.length) {
+      body.append(heading('先前尝试（同一主号只计一人）'));
+      const outcomes = [null, 'Succeeded', 'Partial', 'Failed', 'SkippedWholesaleB', 'NotExecuted', 'Cancelled'];
+      for (const attempt of batch.previousMains) {
+        const state = outcomes[attempt.outcome];
+        const round = attempt.roundNumber > 0 ? `第 ${attempt.roundNumber} 轮` : '未开轮';
+        body.append(node('p', 'history-note', [attempt.uid, round, purchaseStateText({ state }),
+          purchaseReasonText(attempt.reason)].filter(Boolean).join(' · ')));
+      }
+    }
+    body.append(purchaseHistoryLogButton(room.code, date, batch));
     details.append(summary, body);
     details.addEventListener('toggle', () => { if (details.isConnected) openBatches.set(key, details.open); });
     panel.append(details);

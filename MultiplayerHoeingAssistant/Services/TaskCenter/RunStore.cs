@@ -103,9 +103,9 @@ public sealed partial class RunStore
         _backupDir = Path.Combine(_runsDir, "_backup");
     }
 
-    /// <summary>默认运行目录（%APPDATA%/NexusBGI/runs）。</summary>
+    /// <summary>运行记录、等待队列、物理复位和仲裁使用同一执行范围。</summary>
     public static string DefaultRunsDir()
-        => Path.Combine(AssistantDataDirectory.Root, "runs");
+        => Path.Combine(AssistantDataDirectory.ExecutionRoot, "runs");
 
     private string PathFor(string runId) => Path.Combine(_runsDir, runId + ".run.json");
 
@@ -550,7 +550,9 @@ public sealed partial class RunStore
     /// - 终态记录不动；幂等键/RunId 绝不变更（不产生第二次执行）。
     /// 返回被标记的记录（供 Reconciler 对账决策）。
     /// </summary>
-    public IReadOnlyList<WorkflowRunRecord> RecoverOnStart()
+    public IReadOnlyList<WorkflowRunRecord> RecoverOnStart() => RecoverOnStart(null);
+
+    internal IReadOnlyList<WorkflowRunRecord> RecoverOnStart(Func<WorkflowRunRecord, bool>? pausedPurchase)
     {
         var recovered = new List<WorkflowRunRecord>();
         foreach (var rec in List())
@@ -617,6 +619,9 @@ public sealed partial class RunStore
                 recovered.Add(rec);
                 continue;
             }
+            // 团购会在重连时自动补查，不能把人工暂停转换成允许自动继续的 Interrupted。
+            if (rec.State == WorkflowRunState.Paused && !hasUnresolvedExternalFact && pausedPurchase?.Invoke(rec) == true)
+                continue;
             // Interrupted 通常幂等保持，但必须先检查未决外部事实；旧/冲突记录不得借 Interrupted 绕过对账。
             if (rec.State == WorkflowRunState.Interrupted && !hasUnresolvedExternalFact)
             {

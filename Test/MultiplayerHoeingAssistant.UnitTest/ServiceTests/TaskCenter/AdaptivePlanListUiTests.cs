@@ -106,6 +106,26 @@ public sealed class AdaptivePlanListUiTests
                 $"窗口变高后列表未扩展：{oldHeight:F1} → {list.ActualHeight:F1}。");
             await AssertLastTaskVisible(list, window);
             Capture(window, $"adaptive-plan-{width}-{ordinaryCount}-resized-last");
+            var roomButton = Descendants<Button>(list).First(b => b.Name == "NodeRoomButton" && b.IsVisible);
+            var rowVm = (NodeEditVm)roomButton.Tag;
+            roomButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Layout(window);
+            var popup = (System.Windows.Controls.Primitives.Popup)view.FindName("NodeRoomPopup");
+            Assert.True(popup.IsOpen);
+            var rooms = (ComboBox)view.FindName("NodeRoomPicker");
+            Assert.Empty(Descendants<TextBox>(popup.Child));
+            Assert.True(rooms.IsVisible && rooms.IsEnabled && !rooms.IsEditable);
+            Assert.Single(rooms.Items.Cast<RoomSwitchChoice>());
+            rooms.SelectedIndex = 0;
+            ((CheckBox)view.FindName("NodeRoomOnline")).IsChecked = true;
+            Descendants<Button>(popup.Child).Single(b => Equals(b.Content, "保存房间")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(popup.IsOpen);
+            Assert.Equal(new WorkflowRoomSettings("甲房", true, "room-id"), rowVm.Model.Room);
+            roomButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Layout(window);
+            Assert.Equal("room-id", Assert.IsType<RoomSwitchChoice>(rooms.SelectedItem).Id);
+            Assert.True(((CheckBox)view.FindName("NodeRoomOnline")).IsChecked);
+            popup.IsOpen = false;
 
             window.Width = width; window.Height = 760;
             await Layout(window);
@@ -175,6 +195,11 @@ public sealed class AdaptivePlanListUiTests
 
     public sealed class PageContext(TaskCenterPanelViewModel panel, RegisterBankViewModel registers)
     {
+        public FlowRoomCatalog RoomSwitchChoicesProvider { get; } = new(async () =>
+        {
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            return [new("room-id", "甲房（1234）", "甲房")];
+        });
         public TaskCenterPanelViewModel TaskCenter => panel;
         public RegisterBankViewModel Registers => registers;
         public int SelectedTabIndex => 1;

@@ -64,6 +64,17 @@ public partial class PathExecutor
 
     private void StopUntrustedMovement()
     {
+        ReleaseContinuousForwardHandoff();
+        if (_relayActionPoint is { MovementEnded: false } point)
+        {
+            point.TravelDistance.Invalidate();
+            if ((point.ContinuousGroundMovement || point.LegacyVaresaStartupOwned) && (point.HurryInputBusy || point.RelayStartupActionOwned))
+            {
+                point.RequestHurryStop();
+                point.StallCancelling = point.StallSuppressSprint = true;
+            }
+            ForgetVaresaDashAfterStop(point, _teapotRelay);
+        }
         InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
         InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyUp);
     }
@@ -71,28 +82,42 @@ public partial class PathExecutor
     // 路线恢复与正常走路在同一主线程消费复苏/跳段，后台回点不参与消费。
     private async Task CheckMovementInterruptionAsync(bool isPoint)
     {
+        await DrainContinuousForwardCleanupAsync();
         ct.ThrowIfCancellationRequested();
         if (!isPoint) return;
         if (_fightRevivalPoint != null && _multiplayerRevivalDetected != 0)
         {
+            ReleaseContinuousForwardHandoff();
+            await DrainContinuousForwardCleanupAsync();
+            if (_relayActionPoint != null) await _relayActionPoint.StopRelayActionAsync(ct);
             InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
             await RecoverFightRevivalAsync();
         }
         if (_fightRevivalPoint == null && TryConsumeRevivalSignal())
         {
+            ReleaseContinuousForwardHandoff();
+            await DrainContinuousForwardCleanupAsync();
+            if (_relayActionPoint != null) await _relayActionPoint.StopRelayActionAsync(ct);
             InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
             Logger.LogWarning("[联机] 走路中检测到复苏信号，跳过本段，前往七天神像回血");
             await TpStatueOfTheSeven(requireLoadingScreen: true, forceStatue: true);
             throw new RetryException("联机：走路中复苏，神像回血后跳到下一段汇合");
         }
-        await HandleCollectiveSkipAsync(MultiplayerCoordinator, CooperativeContext?.IsReplay == true,
+        var skip = HandleCollectiveSkipAsync(MultiplayerCoordinator, CooperativeContext?.IsReplay == true,
             ComputeProgress(CurWaypoints.Item1, CurWaypoint.Item1), async request =>
             {
+                ReleaseContinuousForwardHandoff();
+                await DrainContinuousForwardCleanupAsync();
+                if (_relayActionPoint != null) await _relayActionPoint.StopRelayActionAsync(ct);
                 InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
                 Logger.LogWarning("[联机] 走路中收到集体跳段请求，skipId={SkipId}, target={Target}，前往七天神像回血",
                     request.SkipId, request.TargetProgress);
                 await TpStatueOfTheSeven(requireLoadingScreen: true);
             }, ct);
+        // 已到目标的跳段回执也可能真实等待服务端，不能带着跨点 W 等响应。
+        if (!skip.IsCompletedSuccessfully) ReleaseContinuousForwardHandoff();
+        await DrainContinuousForwardCleanupAsync();
+        await skip;
     }
 
     internal static async Task<Point2f> RetryTrustedMovementAsync(bool isPoint, Func<long> elapsedMilliseconds,
@@ -122,7 +147,7 @@ public partial class PathExecutor
 
     private async Task<(Point2f point, int additionalTimeInMs)> ReadTrustedMovementAsync(
         TrustedMiniMapPosition scope, ImageRegion frame, WaypointForTrack waypoint, bool isPoint,
-        Action<Point2f>? observePickupPosition, Point2f teleportOrigin = default)
+        Action<Point2f>? observePickupPosition, Point2f teleportOrigin = default, Action<bool>? observeMatch = null)
     {
         var elapsed = Stopwatch.StartNew();
         await CheckMovementInterruptionAsync(isPoint);
@@ -131,9 +156,11 @@ public partial class PathExecutor
         await CheckMovementInterruptionAsync(isPoint);
         if (position != default)
         {
+            observeMatch?.Invoke(true);
             Observe(position);
             return (position, 0);
         }
+        observeMatch?.Invoke(false);
 
         // 只给原地转向计算角度，不进入 Observe，也不把传送坐标当成小地图实测结果。
         if (TrustedMiniMapPosition.IsValid(teleportOrigin) && teleportOrigin == prePosition
@@ -146,6 +173,11 @@ public partial class PathExecutor
         }
 
         // 保留可信锚点；不将旧坐标当作当前位置，不在循环内自动重新按 W。
+        ReleaseContinuousForwardHandoff();
+        await DrainContinuousForwardCleanupAsync();
+        // 接力角色可能正在异步长 E/右键，停步重定位前收回动作所有权。
+        if (_relayActionPoint is { } hurryPoint && hurryPoint.ControlsHurryInput)
+            await hurryPoint.StopRelayActionAsync(ct);
         observePickupPosition?.Invoke(default);
         Logger.LogDebug("[联机][小地图] 定位不可用，停止移动，在参考点 ({X:F1},{Y:F1}) 附近恢复",
             scope.Anchor.X, scope.Anchor.Y);

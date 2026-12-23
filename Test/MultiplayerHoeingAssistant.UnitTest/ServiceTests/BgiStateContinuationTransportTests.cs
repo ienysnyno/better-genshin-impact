@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using MultiplayerHoeingAssistant.Models;
 using MultiplayerHoeingAssistant.Services;
+using MultiplayerHoeingAssistant.ViewModels;
 using MultiplayerHoeingAssistant.UnitTest.ServiceTests.TaskCenter;
 using Xunit;
 
@@ -40,6 +41,40 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
         await _pipe.DisposeAsync();
         BgiExternalClient.PipeNameOverrideForTest = _previousPipe;
         IpcClient.PipeNameOverrideForTest = _previousIpcPipe;
+    }
+
+    [Fact]
+    public async Task OrdinaryPurchaseActionKeepsTheOriginalStopVersionWithoutAcquiringRetention()
+    {
+        var epoch = new { processId = Epoch.ProcessId, startTicksUtc = Epoch.StartTicksUtc };
+        var reply = await _client.SubmitTaskStartAsync("等待任务", null, 0, 0,
+            idempotencyKey: "purchase-action/original", bgiEpoch: epoch, expectedStopVersion: 7);
+        Assert.True(reply.Success);
+        var sent = Assert.Single(Starts());
+        Assert.Equal(7L, sent.GetProperty("expectedStopVersion").GetInt64());
+        Assert.False(sent.TryGetProperty("retainUntilAcknowledged", out _));
+        await Assert.ThrowsAsync<BgiNotSentException>(() => _client.SubmitTaskStartAsync("后继任务", null, 0, 0,
+            idempotencyKey: "purchase-action/other", bgiEpoch: epoch with { startTicksUtc = 1L }, expectedStopVersion: 7));
+        Assert.Single(Starts());
+    }
+
+    [Fact]
+    public async Task SpecifiedTaskCanBeWithdrawnWhileWaitingForPipeWrite()
+    {
+        var writeLock = (SemaphoreSlim)typeof(BgiExternalClient).GetField("_writeLock", PrivateInstance)!.GetValue(_client)!;
+        using var intent = new CancellationTokenSource();
+        await writeLock.WaitAsync();
+        try
+        {
+            var launch = _client.SubmitTaskStartAsync("等待任务", null, 0, 0,
+                idempotencyKey: "purchase-action/stopped", beforeWriteToken: intent.Token);
+            Assert.False(launch.IsCompleted);
+            intent.Cancel();
+            var ex = await Assert.ThrowsAsync<BgiNotSentException>(() => launch.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(BgiNotSentException.LocalRequestRejected, ex.EvidenceCode);
+            Assert.Empty(Starts());
+        }
+        finally { writeLock.Release(); }
     }
 
     private object Fence(long stopVersion) => new
@@ -419,6 +454,72 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PurchaseSuccessorMarksTheWriteOnlyAfterTransientRoomRefreshRecovers()
+    {
+        _pipe.BodyForTest = (op, _) => op == WorkflowStopAuthority.Operation
+            ? (true, null, null, Fence(7)) : null;
+        var verifies = 0;
+        var writes = 0;
+        var launch = RoomLaunch("room-orch-purchase-refresh", 7) with
+        {
+            BeforeWriting = () => { Assert.Empty(Starts()); writes++; },
+        };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var result = await _client.SubmitRoomOrchestrationTaskAsync(launch,
+            new("乙房准备", false, "revision-frozen", 2, null), _ =>
+            {
+                Assert.Equal(0, writes);
+                if (++verifies == 1)
+                    throw new BgiNotSentException(BgiNotSentException.ChannelNotReady, "同房正在恢复连接");
+                return Task.CompletedTask;
+            }, deadline.Token);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, verifies);
+        Assert.Equal(1, writes);
+        Assert.Single(Starts());
+    }
+
+    [Fact]
+    public async Task CancellingPurchaseSuccessorWhileWaitingForChannelProvesNoWrite()
+    {
+        _pipe.BodyForTest = (op, _) => op == WorkflowStopAuthority.Operation
+            ? (true, null, null, Fence(7)) : null;
+        var checking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var launch = RoomLaunch("room-orch-purchase-cancel-wait", 7) with
+        {
+            BeforeWriting = () => throw new InvalidOperationException("Cancelled request must not enter the wire"),
+        };
+        var start = _client.SubmitRoomOrchestrationTaskAsync(launch, new("乙房准备", false, "revision-frozen", 2, null), _ =>
+        {
+            checking.TrySetResult();
+            throw new BgiNotSentException(BgiNotSentException.ChannelNotReady, "同房正在恢复连接");
+        }, cancel.Token);
+        await checking.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancel.Cancel();
+        var error = await Assert.ThrowsAsync<BgiNotSentException>(() => start.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(BgiNotSentException.LocalRequestRejected, error.EvidenceCode);
+        Assert.Empty(Starts());
+    }
+
+    [Fact]
+    public async Task RetriedUnwrittenPurchaseSuccessorKeepsItsWireIdentityAcrossRoomReconnect()
+    {
+        _pipe.BodyForTest = (op, _) => op == WorkflowStopAuthority.Operation
+            ? (true, null, null, Fence(7)) : null;
+        var launch = RoomLaunch("room-orch-purchase-reconnected", 7) with { WireRoomIdentity = "cutover-b" };
+        var start = new CommandExecutor.CompletionStart("乙房准备", false, "revision-frozen", 2, null);
+        await Assert.ThrowsAsync<BgiNotSentException>(() => _client.SubmitRoomOrchestrationTaskAsync(launch, start,
+            _ => throw new BgiNotSentException(BgiNotSentException.LocalRequestRejected, "原申请在发出前结束"), CancellationToken.None));
+        Assert.Empty(Starts());
+        var result = await _client.SubmitRoomOrchestrationTaskAsync(launch with { RoomIdentity = "reconnected-b" }, start,
+            _ => Task.CompletedTask, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Equal("cutover-b", Assert.Single(Starts()).GetProperty("roomOrchestrationRoomIdentity").GetString());
+    }
+
+    [Fact]
     public async Task RoomSuccessorStopDriftAndFinalVerifierRefusalNeverSend()
     {
         _pipe.BodyForTest = (op, _) => op == WorkflowStopAuthority.Operation
@@ -448,11 +549,14 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
         .Select(r => r.Data!.Value).ToArray();
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, false, true)]
-    public async Task OwnedExecutorExitRecoversFrozenCompletionOnlyAfterExitAndKeepsStopFence(bool native, bool loseReleaseReply, bool managed)
+    [InlineData(false, false, false, false, 0)]
+    [InlineData(false, true, false, false, 0)]
+    [InlineData(true, false, false, false, 0)]
+    [InlineData(false, false, true, false, 0)]
+    [InlineData(false, false, false, true, 0)]
+    [InlineData(true, false, false, true, 4)]
+    public async Task OwnedExecutorExitRecoversFrozenCompletionOnlyAfterExitAndKeepsStopFence(bool native, bool loseReleaseReply,
+        bool managed, bool lostSignal, long replacementVersion)
     {
         var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
             "WindowsPowerShell", "v1.0", "powershell.exe"))
@@ -487,13 +591,29 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
         batch.RecordPolicyExecution(new(oldJob, oldEpoch, true));
         var oldKey = native || managed ? "resume/old-reservation" : batch.PolicyRequestKey;
         var originalSnapshot = batch.SuspendedRawData;
+        var originalIntent = batch.CompletionIntentTimestamp;
+        var oldSignalName = batch.RecoveryStopSignal!.Name;
+        if (lostSignal)
+        {
+            var checkpoint = batch.CaptureRecovery();
+            batch.RecoveryStopSignal.Dispose(); // Both old holders are gone after the simulated process exit.
+            batch = OnlineHoeingBatch.Restore(checkpoint);
+            Assert.Null(batch.RecoveryStopSignal);
+        }
         var executor = new CommandExecutor(null!, "unused", () => _client);
         executor.SeedTakeoverStateForTest("old-reservation", oldEpoch);
         executor.CoordinatedTakeoverAllocated = (ticket, _) =>
         { batch.TakeoverTicket = ticket; batch.PolicyTicketReleased = false; batch.CompletionRecoveryReservationAcquired = false; };
         _pipe.BodyForTest = (op, data) =>
         {
-            if (op == WorkflowStopAuthority.Operation) return (true, null, null, Fence(0));
+            if (op == WorkflowStopAuthority.Operation) return (true, null, null, new
+            {
+                stopVersion = replacementVersion, monotonicFrequency = Stopwatch.Frequency,
+                lastManualStopTimestamp = replacementVersion > 0 ? (long?)(originalIntent - 1) : null,
+                previousPurchaseStopTimestamp = lostSignal ? (long?)(originalIntent - 1) : null,
+                previousStopHistoryKnown = true,
+                bgiEpoch = new { processId = Epoch.ProcessId, startTicksUtc = Epoch.StartTicksUtc }
+            });
             if (op is "task.status" or "ext.task.status")
                 return (true, null, null, new { running = false, slotOccupied = false, executionSlotOccupied = false,
                     executionIdentityAvailable = false, takeoverActive = heldTicket is not null, hasSuspendedTaskContext = false,
@@ -501,7 +621,7 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
             if (op == "task.suspend")
             {
                 reservations++; heldTicket = data!.Value.GetProperty("takeoverTicket").GetString();
-                Assert.Equal(0, data.Value.GetProperty("expectedStopVersion").GetInt64());
+                Assert.Equal(replacementVersion, data.Value.GetProperty("expectedStopVersion").GetInt64());
                 peerStop = Mistletoe.Shared.CoordinatedStopSignal.Open(data.Value.GetProperty("recoveryStopSignal").GetString());
                 Assert.NotNull(peerStop);
                 return (true, null, null, new { takeoverTicket = heldTicket, quiesceConfirmed = true, liveTask = false,
@@ -533,7 +653,7 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
                 Assert.Equal(Epoch.ProcessId, replacement.ProcessId);
                 Assert.NotNull(peerStop); Assert.False(peerStop.IsStopped);
                 Assert.Null(heldTicket); Assert.Null(executor.TakeoverTicketSnapshot);
-                Assert.Equal(0, batch.StateContinuationStopVersion);
+                Assert.Equal(replacementVersion, batch.StateContinuationStopVersion);
                 token.ThrowIfCancellationRequested();
                 return Task.FromResult(true); // Host/Runner callback itself is covered by the production-admission case.
             } : null);
@@ -548,7 +668,10 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
             Assert.Equal(native ? 0 : 1, releases);
             Assert.Null(batch.ProcessRecoveryPreviousEpoch);
             Assert.Equal(Epoch.ProcessId, batch.ExecutionEpoch!.ProcessId);
-            Assert.Equal(0, batch.StateContinuationStopVersion);
+            Assert.Equal(replacementVersion, batch.StateContinuationStopVersion);
+            Assert.Equal(originalIntent, batch.CompletionIntentTimestamp);
+            if (lostSignal) Assert.NotEqual(oldSignalName, batch.RecoveryStopSignal!.Name);
+            Assert.True(CoordinatedBatchLoop.SameEpoch(oldEpoch, batch.LocalSuccessEpoch));
             Assert.Equal(oldJob, Assert.Single(batch.FailedPolicyAttempts).TaskHandle);
             Assert.Equal("executor_exited_result_unknown", batch.FailedPolicyAttempts[0].ErrorCode);
             Assert.Equal(originalSnapshot, batch.SuspendedRawData);
@@ -732,6 +855,57 @@ public sealed class BgiStateContinuationTransportTests : IAsyncLifetime
         await Assert.ThrowsAsync<BgiStateContinuationStoppedException>(() =>
             _client.EnsureCoordinatedRecoveryStopAsync(stopped, CancellationToken.None));
         Assert.Null(stopped.RecoveryStopSignal);
+    }
+
+    [Theory]
+    [InlineData("newer-stop")]
+    [InlineData("unknown-history")]
+    [InlineData("legacy-no-time")]
+    [InlineData("saved-stop")]
+    public async Task LostBothStopHoldersDoNotInventMissingOrRevokedAuthority(string scenario)
+    {
+        // The PID still exists but its saved start time identifies an exited epoch.
+        var retired = new BgiEpoch { ProcessId = Epoch.ProcessId, StartTicksUtc = Epoch.StartTicksUtc - 1 };
+        var previous = new OnlineHoeingBatch(new("lost-stop-holders", 43, 0, 0, 1, "running", "")
+        {
+            Protocol = "hoeing.start.v2", PriorityRecovery = true, StateContinuation = true,
+            ParticipantUids = ["self"], Bindings = new Dictionary<string, IReadOnlyList<CoordinatedHoeingBinding>>
+                { ["self"] = [new("原任务", "group")] }
+        }, "self", new())
+        {
+            ExecutionEpoch = retired, StateContinuationStopVersion = 7, Prepared = true, TakenOver = true,
+            TakeoverTicket = "original-ticket"
+        };
+        previous.EnsureRecoveryStopSignal();
+        var saved = previous.CaptureRecovery();
+        previous.RecoveryStopSignal!.Dispose();
+        var batch = OnlineHoeingBatch.Restore(saved with
+        {
+            CompletionIntentTimestamp = scenario == "legacy-no-time" ? 0 : saved.CompletionIntentTimestamp,
+            Stopped = scenario == "saved-stop"
+        });
+        try
+        {
+            Assert.Null(batch.RecoveryStopSignal);
+            _pipe.BodyForTest = (op, _) => op == WorkflowStopAuthority.Operation ? (true, null, null, new
+            {
+                stopVersion = 0, monotonicFrequency = Stopwatch.Frequency, lastManualStopTimestamp = (long?)null,
+                previousPurchaseStopTimestamp = scenario == "newer-stop" ? saved.CompletionIntentTimestamp + 1 : (long?)null,
+                previousStopHistoryKnown = scenario != "unknown-history",
+                bgiEpoch = new { processId = Epoch.ProcessId, startTicksUtc = Epoch.StartTicksUtc }
+            }) : null;
+            if (scenario is "newer-stop" or "saved-stop")
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    _client.EnsureCoordinatedRecoveryStopAsync(batch, CancellationToken.None));
+            else await Assert.ThrowsAsync<IOException>(() =>
+                _client.EnsureCoordinatedRecoveryStopAsync(batch, CancellationToken.None));
+            Assert.Null(batch.RecoveryStopSignal);
+            Assert.Equal(retired.ProcessId, batch.ExecutionEpoch!.ProcessId);
+            Assert.Equal(retired.StartTicksUtc, batch.ExecutionEpoch.StartTicksUtc);
+            Assert.Equal(0, _pipe.CountOf("task.suspend"));
+            Assert.Empty(Starts());
+        }
+        finally { batch.MarkSettled(); }
     }
 
     [Theory]

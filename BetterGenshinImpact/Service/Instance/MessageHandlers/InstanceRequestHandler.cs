@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using BetterGenshinImpact.GameTask.AutoArtifactsGroupPurchasing;
 using BetterGenshinImpact.GameTask.AutoHoeing;
 using BetterGenshinImpact.GameTask.AutoOnline;
 using BetterGenshinImpact.Service.ExternalInterface;
@@ -646,6 +647,9 @@ internal sealed class InstanceRequestHandler
                 BgiTaskCoordinator.Instance.StopAll();
             var cancellationContext = BetterGenshinImpact.Core.Script.CancellationContext.Instance;
             cancellationContext.ManualCancel();
+            var fence = ExecutionScope.GetManualStopFence();
+            _logger.LogInformation("[人工停止] IPC {Operation}，调用进程={ClientPid}，停止版本={Version}，停止时间={Timestamp}",
+                request.Operation, connection?.ClientProcessId, fence.StopVersion, fence.LastManualStopTimestamp);
             return InstanceIpcEnvelope.Response(request, new { status = "stopped" });
         }
         catch (Exception ex)
@@ -927,18 +931,21 @@ internal sealed class InstanceRequestHandler
         string? acceptedRequestFingerprint = null, string? acceptedRequestOperation = null)
     {
         if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } rejected)
-            throw new ExecutionNotStartedException(jobId, rejected.ErrorCode + ": " + rejected.ErrorMessage);
+            throw new ExecutionNotStartedException(jobId, rejected.ErrorCode + ": " + rejected.ErrorMessage, rejected.ErrorCode ?? "invalid_request");
         if (executionRequest != null && ValidateCoordinatedHoeingRequest(executionRequest) is { } invalidHoeing)
             throw new ExecutionNotStartedException(jobId, invalidHoeing.ErrorMessage!, invalidHoeing.ErrorCode!);
+        var purchaseAssignment = PurchaseGroupExecution.Assignment(executionRequest?.Data);
+        if (executionRequest?.Data?["artifactsGroupPurchasing"] is { Type: not JTokenType.Null } && purchaseAssignment == null)
+            throw new ExecutionNotStartedException(jobId, "团购缺少本轮派工或账号身份", "invalid_request");
         workflowRunId ??= executionIdentity?.WorkflowRunId;
         if (cancellationToken.IsCancellationRequested)
             throw new ExecutionNotStartedException(jobId, "启动前已取消");
         var stopVersion = ExecutionRequestContract.ReadExpectedStopVersion(executionRequest?.Data)
             ?? ExecutionScope.StopVersionNow;
         if (!PreemptionGate.Authorize(takeoverTicket))
-            throw new ExecutionNotStartedException(jobId, "takeover_conflict: 批次票据无效或需升级助手");
+            throw new ExecutionNotStartedException(jobId, "takeover_conflict: 批次票据无效或需升级助手", "takeover_conflict");
         if (ExecutionScope.HasActive || BetterGenshinImpact.GameTask.Common.TaskControl.TaskSemaphore.CurrentCount == 0)
-            throw new ExecutionNotStartedException(jobId, "task_busy: 原流程尚未退出");
+            throw new ExecutionNotStartedException(jobId, "task_busy: 原流程尚未退出", JobErrorCodes.TaskBusy);
         var completion = new TaskCompletionSource<BetterGenshinImpact.GameTask.TaskRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var dispatch = Application.Current!.Dispatcher.InvokeAsync(async () =>
         {
@@ -980,9 +987,9 @@ internal sealed class InstanceRequestHandler
                 if (cancellationToken.IsCancellationRequested)
                     throw new ExecutionNotStartedException(jobId, "启动前已取消");
                 if (stopVersion != ExecutionScope.StopVersionNow) throw new ExecutionNotStartedException(jobId, "启动前已被用户停止");
-                if (ExecutionScope.HasActive) throw new ExecutionNotStartedException(jobId, "task_busy");
+                if (ExecutionScope.HasActive) throw new ExecutionNotStartedException(jobId, "task_busy", JobErrorCodes.TaskBusy);
                 if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } expired)
-                    throw new ExecutionNotStartedException(jobId, expired.ErrorCode + ": " + expired.ErrorMessage);
+                    throw new ExecutionNotStartedException(jobId, expired.ErrorCode + ": " + expired.ErrorMessage, expired.ErrorCode ?? "invalid_request");
                 var descriptor = new JobDescriptor(string.IsNullOrEmpty(groupName) ? JobKind.OneDragon : JobKind.Group,
                     groupName ?? configName ?? throw new ArgumentException("缺少任务名"),
                     jobId.HasValue && source != JobSource.Resume ? JobSource.Ext : source,
@@ -1006,7 +1013,8 @@ internal sealed class InstanceRequestHandler
                     Occurrence: executionIdentity?.Occurrence, Attempt: executionIdentity?.Attempt, // R4.6 B1
                     ExpectedStopVersion: stopVersion,
                     // R4.6 E2-9/E4'：期望 UID 复验 + 收尾抑制（仅严格合同请求携带；旧入口 null/false 零变化）
-                    ExpectedUid: executionRequest == null ? null : ExecutionRequestContract.ReadExpectedUid(executionRequest.Data),
+                    ExpectedUid: artifactsGroupPurchasing != null ? ArtifactsGroupPurchasingScope.Current!.Context.LocalUid
+                        : ExecutionRequestContract.ReadExpectedUid(executionRequest?.Data),
                     SuppressConfigCompletionAction: executionRequest != null && ExecutionRequestContract.ReadSuppressConfigCompletionAction(executionRequest.Data),
                     RequestFingerprint: acceptedRequestFingerprint ?? (executionRequest == null ? null : ExecutionRequestContract.Fingerprint(executionRequest)),
                     RequestOperation: acceptedRequestOperation ?? executionRequest?.Operation,
@@ -1014,7 +1022,7 @@ internal sealed class InstanceRequestHandler
                 var prepared = executionRequest == null ? (Snapshot: (TaskConfigurationContract.Snapshot?)null, SingleIndex: (int?)null)
                     : await PrepareExecutionBeforeRootAsync(executionRequest, jobId);
                 if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } staleBeforeExecution)
-                    throw new ExecutionNotStartedException(jobId, staleBeforeExecution.ErrorCode + ": " + staleBeforeExecution.ErrorMessage);
+                    throw new ExecutionNotStartedException(jobId, staleBeforeExecution.ErrorCode + ": " + staleBeforeExecution.ErrorMessage, staleBeforeExecution.ErrorCode ?? "invalid_request");
                 if (!string.IsNullOrEmpty(groupName))
                 {
                     var path = Path.Combine(BetterGenshinImpact.Core.Config.Global.UserRoot, "ScriptGroup", groupName + ".json");
@@ -1024,24 +1032,37 @@ internal sealed class InstanceRequestHandler
                         throw new ExecutionNotStartedException(jobId, "启动前已停止");
                     for (var i = 0; i < group.Projects.Count; i++) group.Projects[i].Index = i + 1;
                     if (group.Projects.Count == 0) throw new InvalidOperationException("no_work: 配置组为空");
-                    var explicitProjects = startFromIndex > 0
-                        ? SelectExplicitGroupStart(group, startFromIndex, isResume: source == JobSource.Resume) : null;
+                    var explicitProjects = purchaseAssignment != null ? PurchaseGroupExecution.SelectProjects(group, startFromIndex)
+                        : startFromIndex > 0 ? SelectExplicitGroupStart(group, startFromIndex, isResume: source == JobSource.Resume) : null;
                     using var root = ExecutionScope.Start(descriptor);
-                    // R4.6 E2-9：expectedUid 复验——执行权已取得、首个资源副作用前；不符抛 AccountMismatchException（不释放执行权再排队）
-                    await BetterGenshinImpact.Service.OneDragon.ExpectedUidGate.VerifyOrThrowAsync(descriptor.ExpectedUid, cancellationToken);
+                    using var purchase = purchaseAssignment == null ? null : new PurchaseGroupExecution(root,
+                        App.GetService<BetterGenshinImpact.GameTask.Runtime.GameRuntimeService>()!, PurchaseGroupProgress.Open(purchaseAssignment));
+                    // 团购的账号闸门在冷启动就绪、原窗口交接之后，由 TaskRunner 在组内任何任务前执行。
+                    if (purchase == null)
+                        await BetterGenshinImpact.Service.OneDragon.ExpectedUidGate.VerifyOrThrowAsync(descriptor.ExpectedUid, cancellationToken);
+                    else
+                        await purchase.WaitForInputAsync(root.Token);
                     var progress = new BetterGenshinImpact.GameTask.TaskProgress.TaskProgress { CurrentScriptGroupName = groupName };
                     BetterGenshinImpact.GameTask.RunnerContext.Instance.taskProgress = progress;
                     var projects = prepared.SingleIndex is { } only
                         ? group.Projects.Where(p => p.Index == only).ToList()
                         : explicitProjects ?? BetterGenshinImpact.ViewModel.Pages.ScriptControlViewModel.GetNextProjects(group);
                     if (projects.Count == 0) throw new InvalidOperationException("no_work");
-                    FinishCoordinated(await scriptService.RunMulti(projects, groupName, progress, descriptor));
+                    var groupResult = await scriptService.RunMulti(projects, groupName, progress, descriptor);
+                    if (purchase != null)
+                    {
+                        if (purchase.Stopped) groupResult = TaskRunResult.Cancelled;
+                        else if (purchase.EnvironmentLost) throw new PurchaseEnvironmentLostException();
+                        else if (groupResult == TaskRunResult.Ran && ArtifactsGroupPurchasingScope.Current?.Preparing != false)
+                            throw new InvalidOperationException("原生狗粮团购未实际执行，不能按配置组完成结算");
+                    }
+                    FinishCoordinated(groupResult);
                 }
                 else
                 {
                     var vm = App.ServiceProvider.GetService<BetterGenshinImpact.ViewModel.Pages.OneDragonFlowViewModel>()
                         ?? throw new InvalidOperationException("一条龙执行器不可用");
-                    vm.InitConfigList();
+                    vm.InitConfigList(readOnly: descriptor.ConfigRevision != null);
                     var config = vm.ConfigList.FirstOrDefault(c => c.Name == configName)
                         ?? throw new FileNotFoundException("一条龙配置不存在: " + configName);
                     if (!config.TaskEnabledList.Any(p => p.Value))
@@ -1192,9 +1213,10 @@ internal sealed class InstanceRequestHandler
                 }
             }
 
+            // 原生团购复用现有线路字段，不置联机锄地运行标记。
+            string? currentRouteDisplay = isCancelled ? null : ArtifactsGroupPurchasingRouteProgress.Current;
             // 联机锄地进度
             string? hoeingProgress = null;
-            string? currentRouteDisplay = null;
             lock (AutoHoeingProgress.Sync)
             {
                 if (hoeing)
@@ -1379,6 +1401,7 @@ internal sealed class InstanceRequestHandler
                 onlineJobId = onlineSignal.JobId?.ToString("N"),
                 onlineSubmissionKey = onlineSignal.SubmissionKey,
                 onlineStopVersion = onlineSignal.StopVersion,
+                onlineMonotonicTimestamp = onlineSignal.MonotonicTimestamp,
                 hasSuspendedTaskContext,
                 takeoverActive = PreemptionGate.IsArmed,
                 suspendedTakeoverTicket = suspendedCtx?.TakeoverTicket,
@@ -1396,8 +1419,10 @@ internal sealed class InstanceRequestHandler
                 executionIdentityAvailable = executionSnapshot is not null,
                 executionInstanceId = executionSnapshot?.ExecutionInstanceId.ToString("N"),
                 executionStateRevision = executionSnapshot?.StateRevision,
+                planCheckpointPhase = executionSnapshot?.PlanCheckpointPhase,
                 executionRunId = executionSnapshot?.RunId.ToString("N"),
                 executionJobId = executionSnapshot?.JobId?.ToString("N"),
+                executionSubmissionKey = executionSnapshot?.SubmissionKey,
                 executionKind = executionSnapshot?.Kind.ToString(),
                 executionSource = executionSnapshot?.Source.ToString(),
                 executionName = executionSnapshot?.Name,
@@ -1653,12 +1678,24 @@ internal sealed class InstanceRequestHandler
             if (action == null)
                 return InstanceIpcEnvelope.Failure(request, "no_action", $"快捷键 {hotkeyConfigName} 无执行回调");
 
-            await Application.Current.Dispatcher.InvokeAsync(() =>
+            // 暂停/继续在 UI 队列里也可能迟到。以接收时的团购作业为目标，不把切换动作交给下一轮。
+            Guid? PurchasePauseTarget() => hotkeyConfigName == "SuspendHotkey" && BgiTaskCoordinator.IsCreated
+                ? BgiTaskCoordinator.Instance.PurchasePauseHandle : null;
+            var pauseTarget = PurchasePauseTarget();
+            if (hotkeyConfigName == "SuspendHotkey" && request.Data?["expectedPurchaseJob"]?.Value<string>() is { } expected
+                && (expected.Length == 0 ? pauseTarget != null : !Guid.TryParse(expected, out var job) || job != pauseTarget))
+                return InstanceIpcEnvelope.Failure(request, "not_current", "团购作业已变化，未切换其他任务的暂停状态");
+            var executed = await Application.Current.Dispatcher.InvokeAsync(() =>
             {
+                if (pauseTarget != PurchasePauseTarget()) return false;
+                if (pauseTarget is { } purchaseHandle)
+                    return BgiTaskCoordinator.Instance.TryTogglePurchasePause(purchaseHandle);
                 using var authority = hotkeyConfigName is "CancelTaskHotkey" or "BgiEnabledHotkey" or "SuspendHotkey"
                     ? null : ExecutionScope.UseTakeoverTicket(InstanceIpcProtocol.GetStringOrNull(request.Data, "takeoverTicket"));
                 action(null, new Fischless.HotkeyCapture.KeyPressedEventArgs(0, System.Windows.Forms.Keys.None));
+                return true;
             });
+            if (!executed) return InstanceIpcEnvelope.Failure(request, "not_current", "原团购任务已经结束或被停止，暂停或继续未执行");
             return InstanceIpcEnvelope.Response(request, new { status = "executed", hotkeyConfigName });
         }
         catch (Exception ex)

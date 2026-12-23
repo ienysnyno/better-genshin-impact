@@ -109,6 +109,31 @@ internal sealed class ArtifactsGroupPurchasingRoutes(string assetsDirectory)
             : [];
     }
 
+    // 按 v3 的规则从本轮选定的 1P 线路中选最短独立采集线，不移动或改写订阅包。
+    public string? ShortCollectionRoute(string region)
+    {
+        string? best = null;
+        var shortest = int.MaxValue;
+        foreach (var path in Files(region, "前执行"))
+        {
+            if (IsHandoffRoute(path) || Path.GetFileName(path).Contains("复位程序")) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("positions", out var points)
+                    || points.ValueKind != JsonValueKind.Array || points.GetArrayLength() == 0 || points.GetArrayLength() >= shortest) continue;
+                if (points.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("type", out var type)
+                    || type.ValueKind != JsonValueKind.String) || !points[0].GetProperty("type").ValueEquals("teleport")) continue;
+                if (!points.EnumerateArray().Any(p => p.GetProperty("type").ValueEquals("target")
+                    || p.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String && action.ValueEquals("combat_script"))) continue;
+                best = path;
+                shortest = points.GetArrayLength();
+            }
+            catch (JsonException) { continue; }
+        }
+        return best;
+    }
+
     // 现有包三个区域的前执行末尾各有一条 9999...T人点 单点传送路线。
     // 它不是狗粮数量统计，而是原路线明确提供的交接点；不能在前一条路线结束时提前释放。
     public static bool IsHandoffRoute(string path)
@@ -132,22 +157,29 @@ internal sealed class ArtifactsGroupPurchasingRoutes(string assetsDirectory)
     }
 }
 
-internal enum ArtifactsGroupPurchasingAvailability { Waiting, Ready, Invalidated, Released, Failed }
+internal enum ArtifactsGroupPurchasingAvailability { Waiting, Ready, Invalidated, HandedOff, Failed }
 
 internal static class ArtifactsGroupPurchasingDecisions
 {
+    // 未到位小号撤回时，服务端要求旧作业退队，仍保留本轮等待它重新上线。恢复期限由服务端裁定。
+    internal static bool IsTemporaryWithdrawal(ArtifactsGroupPurchasingMember member) => member is
+    {
+        Phase: ArtifactsGroupPurchasingPhase.Recovering, WasPositioned: false, ReleaseRequested: true,
+        Released: false, RegionInvalid: false, HandoffComplete: false
+    };
+
     internal static ArtifactsGroupPurchasingAvailability Availability(ArtifactsGroupPurchasingMember? member)
     {
-        if (member is null) return ArtifactsGroupPurchasingAvailability.Waiting;
-        // 真实离世（不是通信中断）且尚未交接时，该区域失效；不可由重连覆盖。
-        if (member.RegionInvalid || member.WasPositioned && !member.ReleaseRequested
-            && (member.Phase == ArtifactsGroupPurchasingPhase.LeftWorld || member.Released))
-            return ArtifactsGroupPurchasingAvailability.Invalidated;
-        // 未曾真正到位的成员即使已经退出，也不能让集合成功或运行该区域后执行。
-        if (!member.WasPositioned && (member.Released || member.ReleaseRequested))
+        if (member is null || IsTemporaryWithdrawal(member)) return ArtifactsGroupPurchasingAvailability.Waiting;
+        var releaseStarted = member.ReleaseRequested || member.Released || member.Phase is
+            ArtifactsGroupPurchasingPhase.ReleaseRequested or ArtifactsGroupPurchasingPhase.Releasing or ArtifactsGroupPurchasingPhase.Released;
+        if (member.RegionInvalid) return ArtifactsGroupPurchasingAvailability.Invalidated;
+        if (!member.WasPositioned && (releaseStarted || member.HandoffComplete))
             return ArtifactsGroupPurchasingAvailability.Failed;
-        if (member.ReleaseRequested || member.Released)
-            return ArtifactsGroupPurchasingAvailability.Released;
+        if (member.HandoffComplete) return ArtifactsGroupPurchasingAvailability.HandedOff;
+        // 未确认交接就已经开始退队，该站位不能再用于前执行、交接或后执行。
+        if (releaseStarted || member.WasPositioned && member.Phase == ArtifactsGroupPurchasingPhase.LeftWorld)
+            return ArtifactsGroupPurchasingAvailability.Invalidated;
         return member.Phase switch
         {
             ArtifactsGroupPurchasingPhase.Positioned when member.Seat is >= 2 and <= 4 => ArtifactsGroupPurchasingAvailability.Ready,

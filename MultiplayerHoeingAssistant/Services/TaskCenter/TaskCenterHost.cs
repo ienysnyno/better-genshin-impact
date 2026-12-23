@@ -230,7 +230,7 @@ public sealed partial class TaskCenterHost
             await Task.Run(() =>
             {
                 CaptureRecoverableLocalWaitRuns();
-                var recovered = _runs.RecoverOnStart();
+                var recovered = _runs.RecoverOnStart(IsRegisteredPurchaseWorkflow);
                 if (recovered.Count > 0)
                 {
                     var unknown = recovered.Count(run => run.State == WorkflowRunState.Unknown);
@@ -382,7 +382,7 @@ public sealed partial class TaskCenterHost
                 {
                     if (_shutdown || CapabilityBlockReason() is not null)
                         return HostActionResult.Unavailable("宿主已关闭或当前无本地执行能力");
-                    var dataRoot = _admissionRoot ?? Directory.GetParent(_runsDirPath!)!.FullName;
+                    var dataRoot = Path.GetDirectoryName(_workflows.RootDirectory)!;
                     var report = LegacyMigrationCandidateService.Prepare(sourceUserRoot,
                         Path.Combine(dataRoot,"legacy-migration-candidates"),_workflows);
                     return HostActionResult.Effective((report.Reused ? "已复用" : "已生成") +
@@ -394,7 +394,7 @@ public sealed partial class TaskCenterHost
     }
 
     private string LegacyCandidateRoot()
-        => Path.Combine(_admissionRoot ?? Directory.GetParent(_runsDirPath!)!.FullName, "legacy-migration-candidates");
+        => Path.Combine(Path.GetDirectoryName(_workflows.RootDirectory)!, "legacy-migration-candidates");
 
     public async Task<HostActionResult> RollbackMigrationAsync(string workflowId)
     {
@@ -565,25 +565,107 @@ public sealed partial class TaskCenterHost
         => WorkflowStopAuthority.TryEpoch(authority.Epoch, out var epoch)
             && ProbeOriginalBgiProcess(epoch.ProcessId, epoch.StartTicksUtc) == false;
 
-    public async Task<HostActionResult> StartWorkflowAsync(string workflowId, string? entryNodeId = null, string? expectedRevision = null,
-        string? stopAfterNodeId = null, string? purchaseIntentId = null, CancellationToken purchaseCancellation = default)
+    internal Func<bool>? CancelledPurchasePostNeedsAdmissionDrain { get; set; }
+    // 只在执行端收到显式计划表操作时等待团购让位。时间取自用户发起时，不能用让位完成时间覆盖期间的新停止。
+    internal Func<long, Task>? BeforeManualWorkflowAsync { get; set; }
+    private readonly Dictionary<long, string?> _pendingManualWorkflows = new();
+
+    // 恢复保留最初的 StopAuthority，不能用本次点击时间去匹配原运行的授权时间。
+    internal bool TryGetPendingManualWorkflow(long timestamp, out string? runId)
     {
-        if (purchaseIntentId == null) RoomOrchestrationNewIntent?.Invoke("用户启动新计划表");
+        lock (_gate) return _pendingManualWorkflows.TryGetValue(timestamp, out runId);
+    }
+
+    private IDisposable? TrackManualWorkflow(long timestamp, string? runId = null)
+    {
+        if (BeforeManualWorkflowAsync == null) return null;
+        lock (_gate) _pendingManualWorkflows[timestamp] = runId;
+        return new ControlScope(() => { lock (_gate) _pendingManualWorkflows.Remove(timestamp); });
+    }
+
+    private async Task BeforeManualWorkflowIntentAsync(string reason, long timestamp)
+    {
+        Interlocked.Increment(ref _manualWorkflowRevision);
+        RoomOrchestrationNewIntent?.Invoke(reason);
+        if (BeforeManualWorkflowAsync is { } yieldPurchase && !_shutdown && CapabilityBlockReason() is null)
+            await yieldPurchase(timestamp).ConfigureAwait(false);
+        await DrainCancelledPurchasePostAdmissionAsync().ConfigureAwait(false);
+    }
+
+    internal async Task DrainCancelledPurchasePostAdmissionAsync()
+    {
+        if (CancelledPurchasePostNeedsAdmissionDrain?.Invoke() != true) return;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+        budget.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            // The already-cancelled, known-unwritten successor still owns the registration/submit unwind.
+            // Do not let its transient reservation reject a newer explicit manual start.
+            await _roomOrchestrationDirectAdmissionGate.WaitAsync(budget.Token).ConfigureAwait(false);
+            _roomOrchestrationDirectAdmissionGate.Release();
+            await _roomOrchestrationWorkflowGate.WaitAsync(budget.Token).ConfigureAwait(false);
+            _roomOrchestrationWorkflowGate.Release();
+        }
+        catch (OperationCanceledException) { /* Existing arbitration still decides unresolved occupancy. */ }
+    }
+
+    public Task<HostActionResult> StartWorkflowAsync(string workflowId, string? entryNodeId = null, string? expectedRevision = null,
+        string? stopAfterNodeId = null, string? purchaseIntentId = null, CancellationToken purchaseCancellation = default,
+        WorkflowStopAuthorityRecord? purchaseAuthority = null)
+        => StartWorkflowCoreAsync(workflowId, entryNodeId, expectedRevision, stopAfterNodeId, purchaseIntentId,
+            purchaseCancellation, purchaseAuthority, null);
+
+    internal Task<HostActionResult> StartPurchaseWorkflowAsync(TaskConflictPolicySettings policy,
+        WorkflowStopAuthorityRecord authority, CancellationToken ct)
+        => StartWorkflowCoreAsync(policy.SpecifiedWorkflowId, null, null, null, authority.IntentId, ct,
+            authority, policy.PostSwitchTask());
+
+    private async Task<HostActionResult> StartWorkflowCoreAsync(string workflowId, string? entryNodeId, string? expectedRevision,
+        string? stopAfterNodeId, string? purchaseIntentId, CancellationToken purchaseCancellation,
+        WorkflowStopAuthorityRecord? purchaseAuthority, TaskConflictPolicySettings? purchasePolicy)
+    {
+        if (purchaseIntentId != purchaseAuthority?.IntentId || purchaseAuthority != null && !_admissionWired)
+            return HostActionResult.Unavailable("团购原上线授权或计划表准入未确认，未启动");
+        var explicitIntentTimestamp = purchaseAuthority?.IntentTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
+        using var manual = purchaseIntentId == null ? TrackManualWorkflow(explicitIntentTimestamp) : null;
+        if (purchaseIntentId == null)
+            await BeforeManualWorkflowIntentAsync("用户启动新计划表", explicitIntentTimestamp).ConfigureAwait(false);
         if (purchaseCancellation.IsCancellationRequested) return HostActionResult.Unavailable("团购原任务意图已撤回");
         using var authorityScope = EnterExecutionAuthorityScope();
         using var configurationOperation = TryBeginConfigurationOperation();
         if (configurationOperation is null) return HostActionResult.Unavailable("配置迁移尚未结束，暂停新的执行")
             with { PurchaseRetry = purchaseIntentId != null };
-        var explicitIntentTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         var explicitIntentId = purchaseIntentId ?? Guid.NewGuid().ToString("N");
-        if (purchaseIntentId != null && _runs.List().Any(run => run.WorkflowId == workflowId
-                && run.StopAuthority?.IntentId == purchaseIntentId))
-            return HostActionResult.Registered("本次团购指定计划已受理，沿原运行继续");
+        if (purchaseIntentId != null)
+        {
+            if (CapabilityBlockReason() is { } blocked) return HostActionResult.Unavailable(blocked)
+                with { PurchaseRetry = _configurationTransfer };
+            var key = "purchase-action/" + purchaseIntentId;
+            if (NeedsPriorPurchaseBindingCheck(key, workflowId))
+                return HostActionResult.Unavailable("本次团购请求已有其他绑定或已撤销，只核对原任务");
+            var prior = _runs.List().Where(run => run.WorkflowId == workflowId && run.StopAuthority?.IntentId == purchaseIntentId).ToList();
+            if (prior.Any(run => run.StopRequested || IsExecutionUnavailable(run)))
+                return HostActionResult.Unavailable("本次团购指定计划已被人工停止");
+            if (prior.Count != 0)
+            {
+                var registered = prior.Where(IsRegisteredPurchaseWorkflow).Take(2).ToArray();
+                if (registered is [var existing] && existing.StopAuthority == purchaseAuthority)
+                {
+                    var status = await ContinuePurchaseWorkflowAsync(purchaseIntentId, () => !purchaseCancellation.IsCancellationRequested,
+                        purchaseCancellation, existing.RunId).ConfigureAwait(false);
+                    if (status != null) return HostActionResult.Registered($"本次团购指定计划沿原运行 {existing.RunId} 继续核对，状态={status.Status}");
+                }
+                if (registered.Length != 0 || prior.Any(run => run.CurrentSubmission != null || run.TriggerConsumed
+                        || run.TailReached || run.NodeOutcomes.Count != 0 || IsDriving(run.WorkflowId)))
+                    return HostActionResult.Unavailable("团购原计划运行或停止授权尚未核对，不重复登记") with { PurchaseRetry = true };
+            }
+        }
         // R4.9 I2：关闭/能力预检先于恢复屏障（恢复扫描会写运行文件，监控端不得先产生副作用）
         lock (_gate)
         {
-            if (_shutdown) return HostActionResult.Unavailable("任务中心宿主已关闭");
-            if (CapabilityBlockReason() is { } capPre) return HostActionResult.Unavailable(capPre);
+            if (_shutdown) return HostActionResult.Unavailable("任务中心宿主已关闭") with { PurchaseRetry = purchaseIntentId != null };
+            if (CapabilityBlockReason() is { } capPre) return HostActionResult.Unavailable(capPre)
+                with { PurchaseRetry = purchaseIntentId != null && _configurationTransfer };
         }
         if (!_admissionWired) await EnsureRecoveredAsync().ConfigureAwait(false);
         WorkflowSnapshot snapshot;
@@ -604,7 +686,9 @@ public sealed partial class TaskCenterHost
         {
             if (expectedRevision is not null && !string.Equals(expectedRevision, snapshot.Revision, StringComparison.OrdinalIgnoreCase))
                 return HostActionResult.Unavailable("流程修订已改变，请重新预览并选择起点。");
-            initialCursor = new WorkflowPlan(snapshot.Document).ExplicitEntryCursor(entryNodeId);
+            initialCursor = purchasePolicy is null
+                ? new WorkflowPlan(snapshot.Document).ExplicitEntryCursor(entryNodeId)
+                : ResolveCompletionWorkflowCursor(purchasePolicy, snapshot);
             if (stopAfterNodeId is not null)
             {
                 if (entryNodeId is null || !string.Equals(entryNodeId, stopAfterNodeId, StringComparison.Ordinal))
@@ -620,8 +704,9 @@ public sealed partial class TaskCenterHost
         // 等待随宿主退出取消（会诊 阻断2：确保纳入退出管理，退出期不得继续拉起/探测）
         try
         {
-            if (await EnsureExecutionEnvironmentAsync(_shutdownCts.Token).ConfigureAwait(false) is { } startEnvError)
-                return HostActionResult.Unavailable(startEnvError);
+            using var environment = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, purchaseCancellation);
+            if (await EnsureExecutionEnvironmentAsync(environment.Token).ConfigureAwait(false) is { } startEnvError)
+                return HostActionResult.Unavailable(startEnvError) with { PurchaseRetry = purchaseIntentId != null };
         }
         catch (OperationCanceledException)
         {
@@ -637,7 +722,7 @@ public sealed partial class TaskCenterHost
         // 未接线=旧路径（既有测试接缝默认——R4 行为合同不变）。
         if (_admissionWired)
             return await SubmitFlowStartViaAdmissionAsync(workflowId, snapshot, explicitIntentId, explicitIntentTimestamp, initialCursor,
-                stopAfterNodeId, purchaseIntentId != null, purchaseCancellation).ConfigureAwait(false);
+                stopAfterNodeId, purchaseAuthority, purchaseCancellation, purchasePolicy?.SpecifiedTaskPriority ?? 0).ConfigureAwait(false);
 
         BgiExternalClient? client;
         lock (_gate)
@@ -684,7 +769,10 @@ public sealed partial class TaskCenterHost
 
     private async Task<HostActionResult> ResumeRunCoreAsync(string runId, bool notifyNewIntent)
     {
-        if (notifyNewIntent) RoomOrchestrationNewIntent?.Invoke("用户恢复计划表");
+        var timestamp = notifyNewIntent ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        using var manual = notifyNewIntent ? TrackManualWorkflow(timestamp, runId) : null;
+        if (notifyNewIntent)
+            await BeforeManualWorkflowIntentAsync("用户恢复计划表", timestamp).ConfigureAwait(false);
         using var controlCall = EnterControlCall();
         ThrowIfAutomaticRecoverySuperseded();
         using var configurationOperation = TryBeginConfigurationOperation();
@@ -1633,19 +1721,22 @@ public sealed partial class TaskCenterHost
     }
 
     // BGI 的 workflowRunId 是线协议 GUID，不是本地 RunId。仅供已确认来自任务中心运行的房间动作调用。
-    internal bool VerifyFlowRoomDependency(string workflowRunId)
+    internal bool VerifyFlowRoomDependency(string workflowRunId) => ReadFlowRoomDependency(workflowRunId) == true;
+
+    // 未确认与明确失效分开，避免一次读盘或断线故障撤销仍有效的上线请求。
+    internal bool? ReadFlowRoomDependency(string workflowRunId)
     {
         if (!Guid.TryParse(workflowRunId, out var wireId)) return false;
         try
         {
             var matches = _runs.List().Where(r => Guid.TryParse(r.WireRunId, out var wire) && wire == wireId).Take(2).ToArray();
-            if (matches.Length != 1) return false;
+            if (matches.Length != 1) return null;
             var run = matches[0];
             if (!TaskFlowRuntime.RequiresRoomDependency(run)) return true; // 普通独立上线保持原入口的准入语义。
-            return !run.StopRequested && run.State is not (WorkflowRunState.Cancelled or WorkflowRunState.Failed or WorkflowRunState.Unknown)
-                && !IsExecutionUnavailable(run) && FlowRuntime.VerifyRoomDependency(run);
+            if (run.StopRequested || run.State is WorkflowRunState.Cancelled or WorkflowRunState.Failed || IsExecutionUnavailable(run)) return false;
+            return run.State != WorkflowRunState.Unknown && FlowRuntime.VerifyRoomDependency(run) ? true : null;
         }
-        catch { return false; }
+        catch { return null; }
     }
 
     private HandoffRegisterResult? VerifyHandoffRoom(StartupHandoffRequest request)
@@ -1709,7 +1800,7 @@ public sealed partial class TaskCenterHost
         if (VerifyHandoffRoom(request) is { } staleRoom) return staleRoom;
         if (LedgerGate(request) is { } receipt)
             return await ReplayAccountPreparationAsync(request, receipt, ct).ConfigureAwait(false);
-        RoomOrchestrationNewIntent?.Invoke("启动中心新任务移交");
+        if (!request.IsQuickStart) RoomOrchestrationNewIntent?.Invoke("启动中心新任务移交");
 
         // 环境确保（2026-09-20 修复+会诊处置：台账之后、快照之前——受理事实优先（重放同键由 LedgerGate 先回执，不触发拉起）；
         // 锁外有界等待，取消随调用方 ct 与宿主退出联动。失败经台账复核回执：等待期间同键可能已被并发请求受理，
@@ -1895,7 +1986,8 @@ public sealed partial class TaskCenterHost
                 // 来源权威＝运行台账的受理登记事实（AMD-1-5 第 2 类来源）；epoch 不可用 ⇒ 留空（后继准入
                 // 不签发、不发送，**不得**读当前 epoch 补造），受理本身仍按 R4.9 既有合同成立。
                 run = _runs.CreateRun(request.WorkflowId, snapshot.Revision,
-                    note: $"启动中心移交受理（{request.Mode}，执行 {shortId}）",
+                    note: request.IsQuickStart ? $"快速启动受理（执行 {shortId}）"
+                        : $"启动中心移交受理（{request.Mode}，执行 {shortId}）",
                     handoff: BuildIdentity(request),
                     admissionSourceScope: AdmissionSourceScopeForRun(), stopAuthority: request.StopAuthority);
                 if (request.AssistantRoomIdentity is { } room) FlowRuntime.BindRoomDependency(run.RunId, room);
@@ -2316,7 +2408,7 @@ public sealed partial class TaskCenterHost
         try
         {
             var run = _runs.Load(runId);
-            if (run?.State != WorkflowRunState.Unknown) return;
+            if (run?.State != WorkflowRunState.Unknown || RetainPurchaseAdmission(run)) return;
             var retiredSubmission = _admission.RetireUnknownSubmission(runId,
                 "drive:unknown_operation_retirement");
             if (retiredSubmission.ReasonCode is not ("no_submission" or "submission_owner_mismatch"

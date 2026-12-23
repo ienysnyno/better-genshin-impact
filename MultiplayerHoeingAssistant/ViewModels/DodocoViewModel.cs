@@ -266,6 +266,15 @@ public sealed class DodocoViewModel : ViewModelBase, IDisposable
     // ========== Tab 导航 ==========
 
     private int _selectedTabIndex;
+
+    // 进入桌面监控只要求本机房间信息完整。
+    private bool CanEnterDesktopMonitor()
+    {
+        if (_disposed || _mainVm.CurrentPage != AppPage.Dodoco) return false;
+        if (Monitor.UuContext is not null) return true;
+        MessageBox.Show("请先配置联机房间和本机成员，再进入桌面监控。", "桌面监控", MessageBoxButton.OK, MessageBoxImage.Information);
+        return false;
+    }
     /// <summary>当前 Tab：0=实时日志 1=日志浏览 2=异常监控 3=锄地数据 4=桌面监控。</summary>
     public int SelectedTabIndex
     {
@@ -273,6 +282,7 @@ public sealed class DodocoViewModel : ViewModelBase, IDisposable
         set
         {
             var old = _selectedTabIndex;
+            if (value == 4 && old != 4 && !CanEnterDesktopMonitor()) return;
             if (!SetProperty(ref _selectedTabIndex, value)) return;
             if (value == 2)
             {
@@ -1162,8 +1172,9 @@ public sealed class DodocoViewModel : ViewModelBase, IDisposable
             EvaluateSubscription();
             if (SelectedTabIndex == 4)
             {
-                if (_mainVm.CurrentPage == AppPage.Dodoco) Monitor.OnTabActivated();
-                else Monitor.OnTabDeactivated();
+                if (_mainVm.CurrentPage != AppPage.Dodoco) Monitor.OnTabDeactivated();
+                else if (CanEnterDesktopMonitor()) Monitor.OnTabActivated();
+                else SelectedTabIndex = 0;
             }
         }
         if (e.PropertyName == nameof(MainViewModel.IsObserverMode))

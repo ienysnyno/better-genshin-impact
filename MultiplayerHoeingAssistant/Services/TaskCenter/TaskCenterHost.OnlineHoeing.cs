@@ -253,6 +253,41 @@ public sealed partial class TaskCenterHost
         }
     }
 
+    internal static bool IsUnsafePurchaseCheckpoint(string? phase)
+        => phase is "preExecution" or "groupComplete" or "dragonComplete";
+
+    // 团购没有普通联机批次的独立恢复快照。必须先关联可恢复的原计划，不能把登记失败当成没有原计划。
+    internal OnlineHoeingPreparation PrepareArtifactsPurchase(int generation,
+        CommandExecutor.ExecutionBoundarySnapshot snapshot, string? supersedingWorkflowId = null, string? checkpointPhase = null)
+    {
+        checkpointPhase ??= snapshot.PlanCheckpointPhase;
+        if (snapshot.Active != null && IsUnsafePurchaseCheckpoint(checkpointPhase))
+            return new(false, null, $"原计划正处于 {checkpointPhase}，等待可恢复位置再接管");
+        if (snapshot.Active is { } active && (active.ProcessId != snapshot.ProcessId || active.StartTicksUtc != snapshot.StartTicksUtc))
+            return new(false, null, "当前执行根与团购接管进程不一致，等待重新核对");
+        try
+        {
+            return PrepareOnlineHoeing(generation, snapshot, stateContinuation: true, priorityRecovery: true,
+                supersedingWorkflowId: supersedingWorkflowId, purchase: true);
+        }
+        catch (Exception ex) when (OnlineRecordTemporarilyUnavailable(ex))
+        {
+            return new(false, OnlineHoeingManagedRun(generation), "原计划交接记录暂不可用，等待补查：" + ex.Message);
+        }
+    }
+
+    // 最后一项正常退出后，Runner 会清空 Cursor，再因发送门关闭停在收尾前。
+    // 用已落盘的末项身份核对这次空隙交接，保留 TailReached 和空游标，不能重发末项。
+    private static WorkflowNodeCursor? PurchaseGapCursor(WorkflowRunRecord run)
+    {
+        if (run.Cursor != null) return run.Cursor;
+        if (!run.TailReached || !run.OnlineHoeingGateParked || RunStore.HasUnresolvedExternalFact(run)
+            || run.NodeOutcomes.LastOrDefault() is not { NodeId.Length: > 0, RetryNextAttempt: null } last
+            || last.Result is not ("succeeded" or "failed" or "rejected" or "skippedUser" or "skippedFilter")) return null;
+        return new() { NodeId = last.NodeId, Occurrence = last.Occurrence, LoopIteration = last.LoopIteration,
+            Attempt = last.Attempt ?? 0 };
+    }
+
     private static bool IsUnconsumedGapSubmission(WorkflowRunRecord run, string epoch)
         => run.State == WorkflowRunState.Running && !run.StopRequested && run.PendingCompletion is null
            && run.CurrentSubmission is { Intent: SubmitIntentState.Submitted, SendAttempted: true,
@@ -264,7 +299,7 @@ public sealed partial class TaskCenterHost
 
     internal OnlineHoeingPreparation PrepareOnlineHoeing(int generation,
         CommandExecutor.ExecutionBoundarySnapshot snapshot, bool stateContinuation = false, bool priorityRecovery = false,
-        string? supersedingWorkflowId = null)
+        string? supersedingWorkflowId = null, bool purchase = false)
     {
         if (!_onlineSendGate.IsClosed)
             return new OnlineHoeingPreparation(false, null, "任务中心接管闸门尚未关闭");
@@ -276,8 +311,14 @@ public sealed partial class TaskCenterHost
             return new OnlineHoeingPreparation(false, null, "BGI 进程纪元在接管前发生变化");
 
         WorkflowRunRecord? target = null;
-        var currentRuns = (priorityRecovery ? _runs.ReadPriorityPreparationRecords() : _runs.List())
+        var currentRuns = (priorityRecovery && !purchase ? _runs.ReadPriorityPreparationRecords() : _runs.List())
             .Where(run => !IsExecutionUnavailable(run)).ToList();
+        if (purchase && snapshot.Active is { } root && currentRuns.Any(run => run.CurrentSubmission is { } sub
+                && (Guid.TryParse(sub.JobId, out var jobId) && jobId == root.JobId || sub.Key == root.SubmissionKey)
+                && (!Guid.TryParse(run.WireRunId, out var wireId) || wireId != root.RunId || sub.Epoch != epoch
+                    || root.SubmissionKey is not null && sub.Key != root.SubmissionKey || sub.ExecutionExitConfirmed
+                    || run.State == WorkflowRunState.Paused || run.StopRequested || run.IsTerminal)))
+            return new(false, null, "执行根和原计划的作业、进程或提交身份不一致，暂不接管");
         if (currentRuns.Any(r => BlocksCurrentOnlineBatch(r, epoch)))
             return new OnlineHoeingPreparation(false, null, "上一轮计划接管或恢复作业尚未结清");
         var runs = currentRuns.Where(r => !r.IsTerminal).ToList();
@@ -328,7 +369,8 @@ public sealed partial class TaskCenterHost
         if (snapshot.Active is null && RunStore.HasUnresolvedExternalFact(target) && !pendingUnsent)
             return new OnlineHoeingPreparation(false, null,
                 "任务间隙仍有未确认的节点提交或终态，不能按空闲接管");
-        if (target.Cursor is not { } cursor)
+        var purchaseGap = purchase && snapshot.Active == null;
+        if ((purchaseGap ? PurchaseGapCursor(target) : target.Cursor) is not { } cursor)
             return new OnlineHoeingPreparation(false, null, "计划运行缺当前节点游标");
         if (target.StopRequested)
             return new OnlineHoeingPreparation(false, target.RunId, "原计划已请求停止，不登记恢复");
@@ -355,7 +397,7 @@ public sealed partial class TaskCenterHost
         if (!_runs.UpdateMergingIf(target.RunId, latest =>
             {
                 if (latest.IsTerminal || latest.StopRequested || latest.OnlineHoeingHandoff is not null
-                    || latest.Cursor is not { } currentCursor
+                    || (purchaseGap ? PurchaseGapCursor(latest) : latest.Cursor) is not { } currentCursor
                     || currentCursor.NodeId != cursor.NodeId
                     || currentCursor.Occurrence != cursor.Occurrence
                     || currentCursor.LoopIteration != cursor.LoopIteration
@@ -416,15 +458,28 @@ public sealed partial class TaskCenterHost
             }, out _)) return false;
         lock (_gate)
             if (_onlineHoeingGeneration == generation && _onlineHoeingRunId == runId)
+            {
                 _onlineHoeingRunId = null;
+                _pendingPurchaseReceipt = null;
+            }
         _onlineResumeSignals.TryRemove(runId, out _);
         return true;
     }
 
+    private sealed record PendingPurchaseReceipt(int Generation, string RunId, string Ticket, BgiEpoch Epoch, bool Resume);
+    private PendingPurchaseReceipt? _pendingPurchaseReceipt;
+
     internal bool ConfirmOnlineHoeingSuspend(int generation, string? ticket, string? rawData)
     {
         string? runId;
-        lock (_gate) { runId = _onlineHoeingGeneration == generation ? _onlineHoeingRunId : null; }
+        PendingPurchaseReceipt? pending;
+        lock (_gate)
+        {
+            runId = _onlineHoeingGeneration == generation ? _onlineHoeingRunId : null;
+            pending = _pendingPurchaseReceipt;
+        }
+        if (pending != null && pending.Generation == generation && pending.RunId == runId)
+            return pending.Ticket == ticket && rawData != null && RestorePurchasePlanFromReceipt(pending, rawData) == runId;
         if (runId is null) return true;
         if (!RetryPriorityPreparation(generation, runId)) return false;
         return ConfirmOnlineHoeingSuspendForRun(runId, generation, ticket, rawData);
@@ -508,8 +563,8 @@ public sealed partial class TaskCenterHost
         if (batch.ManagedRunId is { } managed && _runs.Load(managed) is { } savedIntent
             && (savedIntent.StopRequested || IsExecutionUnavailable(savedIntent)))
         { batch.Cancel(); return null; }
-        return await RestorePriorityPlanFromReceiptAsync(batch.Generation, batch.ManagedRunId, ticket, currentEpoch,
-            batch.Policy, batch.SuspendedRawData).ConfigureAwait(false);
+        return RestorePriorityPlanFromReceipt(batch.Generation, batch.ManagedRunId, ticket, currentEpoch,
+            batch.Policy?.Policy == TaskConflictPolicy.Resume, batch.SuspendedRawData);
     }
 
     // 团购使用相同的原计划交接记录和恢复观察，不创建另一类计划接管。
@@ -517,13 +572,91 @@ public sealed partial class TaskCenterHost
         BgiEpoch epoch, TaskConflictPolicySettings policy, string? receipt)
     {
         var current = _onlineEpochProvider?.Invoke() ?? _clientAccessor()?.ServerEpoch;
-        if (!ViewModels.CoordinatedBatchLoop.SameEpoch(epoch, current)) return null;
+        if (!ViewModels.CoordinatedBatchLoop.SameEpoch(epoch, current) || string.IsNullOrWhiteSpace(ticket)
+            || CapabilityBlockReason() != null || _manualResetActive != 0) return null;
         await EnsureRecoveredAsync().ConfigureAwait(false);
-        return await RestorePriorityPlanFromReceiptAsync(generation, runId, ticket, current, policy, receipt).ConfigureAwait(false);
+        return RestorePurchasePlanFromReceipt(new(generation, runId, ticket, epoch,
+            policy.Policy == TaskConflictPolicy.Resume && policy.RoomSwitch == null), receipt);
     }
 
-    private async Task<string?> RestorePriorityPlanFromReceiptAsync(int generation, string? managedRunId, string ticket,
-        BgiEpoch? currentEpoch, TaskConflictPolicySettings? policy, string? receiptJson)
+    private string? RestorePurchasePlanFromReceipt(PendingPurchaseReceipt request, string? receipt)
+    {
+        var (generation, runId, ticket, epoch, allowResume) = request;
+        var current = _onlineEpochProvider?.Invoke() ?? _clientAccessor()?.ServerEpoch;
+        if (!ViewModels.CoordinatedBatchLoop.SameEpoch(epoch, current) || CapabilityBlockReason() != null) return null;
+        lock (_gate)
+            if (_shutdown || _manualResetActive != 0 || _onlineHoeingGeneration > generation
+                || _onlineHoeingGeneration == generation && _onlineHoeingRunId is { } other && other != runId
+                || _pendingPurchaseReceipt is { } pending && pending.Generation == generation && pending.Ticket != ticket)
+                return null;
+        var saved = _runs.Load(runId);
+        if (saved is null || saved.StopRequested || IsExecutionUnavailable(saved) || saved.IsTerminal
+            || saved.State == WorkflowRunState.Paused || saved.OnlineHoeingHandoff is not { } handoff
+            || handoff.Generation != generation || handoff.Epoch != WorkflowStopAuthority.Epoch(epoch)
+            || !handoff.StateContinuation || !handoff.PriorityRecovery) return null;
+        if (handoff.Ticket == null)
+        {
+            // 回执可能先于任务中心的关联写入恢复。空隙没有 workflowRunId，必须另有同票据的 no_task 证明。
+            if (receipt is null)
+            {
+                // 原票据已由助手在发送前保存。先接回待核对责任，拿到该票据回执后才登记挂起或恢复。
+                lock (_gate)
+                {
+                    if (_shutdown || _manualResetActive != 0 || _onlineHoeingGeneration > generation
+                        || _onlineHoeingGeneration == generation && _onlineHoeingRunId is { } owner && owner != runId
+                        || _runs.Load(runId)?.OnlineHoeingHandoff is not { Ticket: null } held || held.Generation != generation)
+                        return null;
+                    _onlineHoeingRunId = runId;
+                    _onlineHoeingGeneration = generation;
+                    _pendingPurchaseReceipt = request;
+                }
+                return null;
+            }
+            try
+            {
+                using var raw = JsonDocument.Parse(receipt);
+                if (raw.RootElement.ValueKind != JsonValueKind.Object) return null;
+                var hasTicket = raw.RootElement.TryGetProperty("takeoverTicket", out var recorded);
+                if (hasTicket && (recorded.ValueKind != JsonValueKind.String || recorded.GetString() != ticket)) return null;
+                if (handoff.Phase == "preparedGap" && (!hasTicket || handoff.OriginalJobId != null
+                    || !raw.RootElement.TryGetProperty("liveTask", out var live) || live.ValueKind != JsonValueKind.False)) return null;
+            }
+            catch (JsonException) { return null; }
+            if (!ConfirmOnlineHoeingSuspendForRun(runId, generation, ticket, receipt)
+                || _runs.Load(runId)?.OnlineHoeingHandoff is not { } linked) return null;
+            handoff = linked;
+        }
+        if (handoff.Ticket != ticket) return null;
+        var resume = allowResume && !IsUnsafePurchaseCheckpoint(handoff.CheckpointPhase);
+        if (handoff.Phase == "gap" && saved.State == WorkflowRunState.Unknown)
+        {
+            // 重启扫描把未结交接标为 Unknown。只恢复同一票据下、无外部未决发送的原空隙，开闸仍由结清入口负责。
+            lock (_gate)
+            {
+                if (!_drives.ContainsKey(saved.WorkflowId) && !_reservedWorkflows.Contains(saved.WorkflowId)
+                    && !_runs.UpdateMergingIf(runId, latest =>
+                    {
+                        if (latest.OnlineHoeingHandoff is not { Phase: "gap", OriginalJobId: null } gap
+                            || gap.Generation != generation || gap.Epoch != handoff.Epoch || gap.Ticket != ticket
+                            || latest.State is not (WorkflowRunState.Unknown or WorkflowRunState.LocalWaitParking)
+                            || latest.StopRequested || IsExecutionUnavailable(latest) || RunStore.HasUnresolvedExternalFact(latest)
+                            || PurchaseGapCursor(latest) is not { } cursor || cursor.NodeId != gap.NodeId || cursor.Occurrence != gap.Occurrence
+                            || cursor.LoopIteration != gap.LoopIteration || cursor.Attempt != gap.Attempt) return false;
+                        latest.State = WorkflowRunState.LocalWaitParking;
+                        latest.OnlineHoeingGateParked = true;
+                        return true;
+                    }, out _)) return null;
+            }
+        }
+        var restored = RestorePriorityPlanFromReceipt(generation, runId, ticket, current, resume, receipt);
+        if (restored == runId)
+            lock (_gate)
+                if (_pendingPurchaseReceipt?.Ticket == ticket) _pendingPurchaseReceipt = null;
+        return restored;
+    }
+
+    private string? RestorePriorityPlanFromReceipt(int generation, string? managedRunId, string ticket,
+        BgiEpoch? currentEpoch, bool resume, string? receiptJson)
     {
         string? wire = null;
         if (receiptJson is { } raw)
@@ -545,7 +678,7 @@ public sealed partial class TaskCenterHost
         if (matches.Length != 1) return null;
         var original = matches[0];
         var handoff = original.OnlineHoeingHandoff!;
-        if (policy?.Policy == TaskConflictPolicy.Resume && handoff.Phase is not
+        if (resume && handoff.Phase is not
             ("preparedGap" or "gap" or "prepared" or "suspended" or "parked" or "resumeRequested" or "resumeAccepted" or "observing" or "terminal"))
             return null;
         if (handoff.Ticket is null && !ConfirmOnlineHoeingSuspendForRun(original.RunId, generation,
@@ -559,7 +692,7 @@ public sealed partial class TaskCenterHost
             _onlineHoeingGeneration = generation;
             _onlineHoeingRunId = original.RunId;
             _stateContinuationRuns[original.RunId] = generation;
-            if (policy?.Policy != TaskConflictPolicy.Resume || handoff.Phase is "preparedGap" or "gap"
+            if (!resume || handoff.Phase is "preparedGap" or "gap"
                 || _drives.ContainsKey(original.WorkflowId) || _reservedWorkflows.Contains(original.WorkflowId))
                 return original.RunId;
             if (!_runs.UpdateMergingIf(original.RunId, latest =>
@@ -860,6 +993,7 @@ public sealed partial class TaskCenterHost
             _reservedWorkflows.Clear();
             _recoverTask = null;
             _onlineHoeingRunId = null;
+            _pendingPurchaseReceipt = null;
             _pendingPriorityPreparation = null;
             _stateContinuationRuns.Clear();
             foreach (var signal in _onlineResumeSignals.Values)
@@ -872,8 +1006,9 @@ public sealed partial class TaskCenterHost
         FlowRuntime.ForgetRevokedDrivesAfterPhysicalReset();
 
         var abandoned = 0;
-        // Owner acquisition and bookkeeping share one deadline; neither a stale owner
-        // nor a missing reply can retain the physical reset's closed gate forever.
+        var resetEpoch = _admissionWired ? CurrentBgiEpoch() : "";
+        // 旧历史回写可以滞后；新一代能否取得实际写入权必须单独确认。
+        var ownershipConfirmed = !_admissionWired;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
         budget.CancelAfter(TimeSpan.FromSeconds(5));
         var barrier = Task.Run(() => _runs.PublishPhysicalResetBarrier(resetAt));
@@ -884,16 +1019,40 @@ public sealed partial class TaskCenterHost
             TryLog("[任务中心] 旧驱动已撤权，但物理复位屏障未能持久化，发送闸门仍关闭：" + ex.Message);
             return (0, false);
         }
+        // 已退出的旧助手仍须观察满一个心跳周期；不能让 5 秒历史写回期限永远早于 15 秒租约到期。
+        var token = budget.Token;
+        if (_admissionWired) budget.CancelAfter(TimeSpan.FromSeconds((_admissionSeams?.OwnershipTtlSeconds ?? 15) + 5));
         var bookkeeping = Task.Run(async () =>
         {
             using var authorityScope = successor.Enter();
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await EnsureControlOwnershipAsync(token).ConfigureAwait(false);
+                    break;
+                }
+                catch (LeaseReadException ex) when (ex.InvalidContent is not null)
+                {
+                    TryLog("[任务中心] " + ex.Message);
+                    await RepairResetLeaseAsync(ex, resetEpoch, resetRevision, token).ConfigureAwait(false);
+                    await EnsureControlOwnershipAsync(token).ConfigureAwait(false);
+                    break;
+                }
+                catch (LeaseReadException ex) when (ex.Unreadable && attempt < 3)
+                {
+                    TryLog("[任务中心] 暂时无法读取仲裁记录，保留原件重试：" + ex.Message);
+                    await Task.Delay(200 * attempt, token).ConfigureAwait(false);
+                }
+            }
+            Volatile.Write(ref ownershipConfirmed, true);
+            budget.CancelAfter(TimeSpan.FromSeconds(5));
             var oldRuns = _runs.List().Where(run => _runs.IsPhysicallyAbandoned(run) && !IsExecutionResetReleased(run)
                 && (ActiveStates.Contains(run.State) || run.OnlineHoeingHandoff is not null || run.OnlineHoeingGateParked))
                 .Select(run => run.RunId).ToArray();
-            await EnsureControlOwnershipAsync(budget.Token).ConfigureAwait(false);
             foreach (var runId in oldRuns)
             {
-                budget.Token.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 if (_runs.UpdateMergingIf(runId, latest =>
                     {
                         if (IsExecutionResetReleased(latest)) return false;
@@ -919,6 +1078,11 @@ public sealed partial class TaskCenterHost
             // Observe a late fault too. Its context keeps this exact generation and may
             // update only the captured old runs; the next reset revokes it as usual.
             _ = ObserveManualResetBookkeepingAsync(bookkeeping);
+            if (!Volatile.Read(ref ownershipConfirmed))
+            {
+                TryLog("[任务中心] BGI 已重建，但尚未取得新任务执行权，未放行新任务：" + ex.Message);
+                return (0, false);
+            }
             TryLog("[任务中心] 物理复位已完成，旧驱动已隔离；原运行记录待恢复，未伪造成功：" + ex.Message);
         }
 
@@ -933,6 +1097,33 @@ public sealed partial class TaskCenterHost
         }
         NotifyStateChanged();
         return (Volatile.Read(ref abandoned), true);
+    }
+
+    private async Task RepairResetLeaseAsync(LeaseReadException failure, string epoch, long revision, CancellationToken ct)
+    {
+        // 调用方已确认本会话 BGI 物理重建、空队列，且旧运行已被持久屏障隔离。
+        // 再核实当前连接与占用，不把普通启动失败、切房或旧重置当成丢弃交接责任的授权。
+        void VerifyReset()
+        {
+            ct.ThrowIfCancellationRequested();
+            TaskCenterDriveAuthority.VerifyCurrent();
+            if (revision != Interlocked.Read(ref _manualResetRevision) || !_onlineSendGate.IsClosed
+                || Volatile.Read(ref _manualResetActive) == 0 || !ExecutionResetEvidence.TryEpoch(epoch, out _, out _)
+                || _localExecutionCapability?.Invoke() != true || CurrentBgiEpoch() != epoch || _admission is not null)
+                throw new RunRecordConflictException("重置或执行端已变化，未重建仲裁记录。");
+        }
+
+        VerifyReset();
+        var client = _clientAccessor() ?? throw new RunRecordConflictException("执行端连接未确认，未重建仲裁记录。");
+        await client.RefreshStatusSnapshotAsync("reset-lease", ct).ConfigureAwait(false);
+        var jobs = await client.QueryJobListAsync(ct).ConfigureAwait(false);
+        if (jobs is null || WorkflowStopAuthority.Epoch(jobs.Epoch) != epoch
+            || jobs.Jobs.Any(job => !BgiJobTerminalPolling.IsTerminal(job.State) || !job.ExecutionExitConfirmed))
+            throw new RunRecordConflictException("当前作业未确认退出，未重建仲裁记录。");
+        if (ReadArbitrationFacts(epoch) is not { ExecutionOccupied: false, ExecutionFactsUnknown: false, F11Active: false })
+            throw new RunRecordConflictException("执行端未确认空闲或已停止，未重建仲裁记录。");
+        var backup = failure.Store.RebuildAfterPhysicalReset(failure.InvalidContent!, VerifyReset);
+        TryLog($"[任务中心] 已隔离损坏的仲裁记录（{backup}），重新申请执行权；未重放旧任务。");
     }
 
     private async Task ObserveManualResetBookkeepingAsync(Task bookkeeping)

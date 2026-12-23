@@ -38,9 +38,10 @@ public static partial class AdminMonitorRoutes
 {
     private sealed record LoginRequest(string? Password);
     private sealed record RoomNoteRequest(string? Note);
-    private sealed record AdminPurchaseHistoryBatch(PurchaseRoomView View, DateTime? EndedAtUtc)
+    internal sealed record AdminPurchaseHistoryBatch(PurchaseRoomView View, DateTime? EndedAtUtc,
+        IReadOnlyList<PurchasePastAttempt>? PreviousMains = null)
     {
-        public RoomMonitorPurchaseSummary? Summary => RoomMonitorPurchaseSummary.Create(View);
+        public RoomMonitorPurchaseSummary? Summary => RoomMonitorPurchaseSummary.Create(View, PreviousMains);
     }
 
     private static bool IsNotesStorageError(Exception exception) =>
@@ -106,7 +107,12 @@ public static partial class AdminMonitorRoutes
             var now = DateTime.UtcNow;
             var timeout = TimeSpan.FromSeconds(playerTimeoutSeconds);
             RoomMonitorSnapshot snapshot;
-            try { snapshot = RoomMonitorSnapshot.Create(manager, now, timeout, history, notes, auth, rooms.GetPurchaseRoomViews()); }
+            try
+            {
+                var readiness = new Dictionary<(string Code, string Uid), string>();
+                var views = rooms.GetPurchaseRoomViews(readiness);
+                snapshot = RoomMonitorSnapshot.Create(manager, now, timeout, history, notes, auth, views, readiness, rooms.GetPotRoomViews());
+            }
             catch (Exception exception) when (IsNotesStorageError(exception))
             {
                 // 团购台账/登记不可读时仍保留原监控入口，不把未知用途视为已确认的锄地用途。
@@ -131,7 +137,7 @@ public static partial class AdminMonitorRoutes
                 history.GetTodayRoomCodes(DateTime.UtcNow).Contains(code, StringComparer.Ordinal);
             try
             {
-                knownRoom = knownRoom || rooms.IsPurchaseRoom("CTRL_" + code) || rooms.GetPurchaseRoomViews().ContainsKey(code);
+                knownRoom = knownRoom || rooms.IsPotRoom("CTRL_" + code) || rooms.IsPurchaseRoom("CTRL_" + code) || rooms.GetPurchaseRoomViews().ContainsKey(code);
                 return store.TrySet(code, note!, knownRoom)
                     ? Results.Json(new { note })
                     : Results.Problem("找不到此助手房间，请刷新房间列表。", statusCode: 404);
@@ -188,7 +194,7 @@ public static partial class AdminMonitorRoutes
                 try
                 {
                     purchases.AddRange(auth.ReadPurchaseHistory(day).Select(entry =>
-                        (entry.RoomCode, new AdminPurchaseHistoryBatch(entry.View, entry.EndedAtUtc))));
+                        (entry.RoomCode, new AdminPurchaseHistoryBatch(entry.View, entry.EndedAtUtc, entry.PreviousMains))));
                     if (day == today)
                     {
                         foreach (var (code, view) in rooms.GetPurchaseRoomViews())

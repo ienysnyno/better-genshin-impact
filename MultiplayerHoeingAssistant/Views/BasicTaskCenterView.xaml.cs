@@ -86,8 +86,59 @@ public partial class BasicTaskCenterView : UserControl
         AddTaskPopup.IsOpen = false;
         NodeSettingsPopup.IsOpen = false;
         NodeTimeWindowPopup.IsOpen = false;
+        NodeRoomPopup.IsOpen = false;
         PlanSettingsPopup.IsOpen = false;
         ResourceTasksPopup.IsOpen = false;
+    }
+
+    private (string WorkflowId, string NodeId, WorkflowRoomSettings? Original)? _roomEdit;
+
+    private async void OpenNodeRoomClick(object sender, RoutedEventArgs e)
+    {
+        if (Host?.Editing is not { } editing || sender is not FrameworkElement { Tag: NodeEditVm node } target) return;
+        CloseTransientEditors();
+        editing.SelectedNode = node;
+        var room = node.Model.Room;
+        _roomEdit = (editing.Draft.WorkflowId, node.NodeId, room);
+        NodeRoomPicker.ItemsSource = null;
+        NodeRoomPicker.IsEnabled = SaveNodeRoom.IsEnabled = false;
+        NodeRoomOnline.IsChecked = room?.Online == true;
+        NodeRoomHint.Text = "正在读取执行端房间…";
+        var generation = _popupOpenGeneration;
+        await Dispatcher.Yield(DispatcherPriority.Input);
+        if (generation != _popupOpenGeneration) return;
+        NodeRoomPopup.PlacementTarget = target;
+        NodeRoomPopup.IsOpen = true;
+        var catalog = RoomSwitchChoicesProvider;
+        if (catalog is null) { NodeRoomHint.Text = "执行端房间列表未就绪，请重新打开。"; return; }
+        await catalog.RefreshAsync();
+        if (generation != _popupOpenGeneration || !NodeRoomPopup.IsOpen || catalog != RoomSwitchChoicesProvider) return;
+        NodeRoomPicker.ItemsSource = catalog.Choices;
+        NodeRoomPicker.SelectedItem = catalog.Resolve(room?.ProfileId, room?.Name);
+        NodeRoomPicker.IsEnabled = SaveNodeRoom.IsEnabled = catalog.Choices.Count > 0;
+        NodeRoomHint.Text = catalog.Notice ?? (room != null && NodeRoomPicker.SelectedItem == null
+            ? "已选房间不可用，请重新选择。" : "房间就绪后执行任务。勾选上线时，还会等待上线登记确认。");
+    }
+
+    private void ApplyNodeRoomClick(object sender, RoutedEventArgs e)
+    {
+        if (NodeRoomPicker.SelectedItem is not RoomSwitchChoice { Name: { } name } choice)
+        { NodeRoomHint.Text = "请选择目标房间，或点“不切换”清除设置。"; return; }
+        CommitNodeRoom(new(name, NodeRoomOnline.IsChecked == true, choice.Id));
+    }
+
+    private void ClearNodeRoomClick(object sender, RoutedEventArgs e) => CommitNodeRoom(null);
+
+    private void CommitNodeRoom(WorkflowRoomSettings? room)
+    {
+        NodeRoomPopup.IsOpen = false;
+        if (_roomEdit is not { } edit || Host?.Editing is not { } editing || editing.Draft.WorkflowId != edit.WorkflowId
+            || editing.Nodes.FirstOrDefault(n => n.NodeId == edit.NodeId) is not { } node || node.Model.Room != edit.Original)
+        {
+            Host?.ShowInlineActionFeedback("计划或房间设置已变化，请重新打开房间设置。", isError: true);
+            return;
+        }
+        node.SetRoom(room);
     }
 
     private void ApplyScrollViewerStyles()

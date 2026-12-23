@@ -33,12 +33,22 @@ public partial class CommandExecutor
     private string? _takeoverTicket;
     internal string? TakeoverTicketSnapshot => _takeoverTicket;
     private BgiEpoch? _takeoverEpoch;
+    private sealed class FixedKeyTakeover(string ticket)
+    {
+        internal string Ticket { get; } = ticket;
+        internal string SubmissionKey { get; } = "fixed-key/" + Guid.NewGuid().ToString("N");
+        internal volatile bool Superseded;
+        internal volatile bool ReleasePending;
+    }
+    private FixedKeyTakeover? _fixedKeyTakeover;
     private readonly SemaphoreSlim _suspendGate = new(1, 1);
     private readonly AsyncLocal<RemoteCommand?> _requestContext = new();
 
-    private object BuildStartPayload(string? groupName, string? configName, int startFromIndex, int generation, string? batchGroupNames = null, string? startFromTaskId = null)
+    private object BuildStartPayload(string? groupName, string? configName, int startFromIndex, int generation,
+        string? batchGroupNames = null, string? startFromTaskId = null, FixedKeyTakeover? keyTakeover = null)
         // R3 原生身份：一条龙起点 startFromTaskId（字符串任务 ID）与组内 startFromIndex 并存，各自消费端各取所需
-        => new { groupName, configName, startFromIndex, startFromTaskId, generation, batchGroupNames, takeoverTicket = _takeoverTicket,
+        => new { groupName, configName, startFromIndex, startFromTaskId, generation, batchGroupNames,
+            idempotencyKey = keyTakeover?.SubmissionKey, takeoverTicket = keyTakeover?.Ticket ?? _takeoverTicket,
             expectedConfigRevision = GetStringParam(_requestContext.Value?.Params, "expectedConfigRevision"),
             bgiEpoch = _requestContext.Value?.Params?.GetValueOrDefault("bgiEpoch"),
             expiresAtUtc = _requestContext.Value?.ExpiresAtUtc };
@@ -123,10 +133,10 @@ public partial class CommandExecutor
 
     /// <summary>助手侧已知的**执行根身份**（来自 BGI `task.status` 的 executionInstanceId ＋ bgiEpoch）。</summary>
     internal readonly record struct ExecutionIdentity(Guid InstanceId, int ProcessId, long StartTicksUtc,
-        Guid? RunId = null, Guid? JobId = null, long StateRevision = 0);
+        Guid? RunId = null, Guid? JobId = null, long StateRevision = 0, string? SubmissionKey = null);
     internal readonly record struct ExecutionBoundarySnapshot(bool Known, bool SlotOccupied,
         int ProcessId, long StartTicksUtc, ExecutionIdentity? Active, bool AutoHoeingRunning = false,
-        bool? AutoHoeingMultiplayer = null);
+        bool? AutoHoeingMultiplayer = null, string? PlanCheckpointPhase = null);
 
     /// <summary>
     /// 助手侧"执行根已退出"的**证据**：只由 BGI 的按身份退出查询产生，**不等于**"看到空闲"。
@@ -666,11 +676,15 @@ public partial class CommandExecutor
         ProbeLog("[WaitForBgiIpcReadyAsync] BGI IPC 就绪等待超时（10s），继续执行");
     }
 
-    public async Task<CommandResult> ExecuteAsync(RemoteCommand command)
+    public Task<CommandResult> ExecuteAsync(RemoteCommand command) => ExecuteAsync(command, null);
+
+    internal async Task<CommandResult> ExecuteAsync(RemoteCommand command, int? stopVersion, int? manualStartVersion = null)
     {
         var previous = _requestContext.Value;
         var previousStopVersion = _commandStopVersion.Value;
-        _commandStopVersion.Value ??= Volatile.Read(ref _allStopVersion);
+        var previousManualStart = _commandManualStartVersion.Value;
+        _commandManualStartVersion.Value = manualStartVersion ?? previousManualStart;
+        _commandStopVersion.Value = stopVersion ?? previousStopVersion ?? CaptureStopVersion();
         _requestContext.Value = command;
         try
         {
@@ -684,6 +698,7 @@ public partial class CommandExecutor
             if (GetStringParam(command.Params, "expectedConfigRevision") != null
                 && _externalClientProvider?.Invoke()?.HasCapability("config.applied") != true)
                 return new CommandResult { Status = "failed", ErrorCode = "capability_required", Message = "BGI 不支持配置应用合同，未启动任务" };
+            if (command.Cmd is "hotkey_execute") ThrowIfStartStopped();
             if (command.Cmd is "start_group" or "start_oneclick" or "start_bgi")
             {
                 ThrowIfStartStopped();
@@ -738,7 +753,12 @@ public partial class CommandExecutor
         {
             return new CommandResult { Status = "failed", Message = ex.Message };
         }
-        finally { _requestContext.Value = previous; _commandStopVersion.Value = previousStopVersion; }
+        finally
+        {
+            _requestContext.Value = previous;
+            _commandStopVersion.Value = previousStopVersion;
+            _commandManualStartVersion.Value = previousManualStart;
+        }
     }
 
     /// <summary>
@@ -1386,7 +1406,8 @@ public partial class CommandExecutor
         BgiExternalClient ext, string? groupName, string? configName, int startFromIndex, int generation,
         string? batchGroupNames = null, string? startFromTaskId = null, CancellationToken cancellationToken = default,
         CancellationToken hostLifetimeToken = default, bool forAdmission = false, string? completionRevision = null,
-        BgiEpoch? completionEpoch = null, string? submissionKey = null)
+        BgiEpoch? completionEpoch = null, string? submissionKey = null, CancellationToken? beforeWriteToken = null,
+        long? expectedStopVersion = null)
     {
         var desc = groupName != null ? $"配置组「{groupName}」" : $"一条龙「{configName}」";
         if (ext is not { State: BgiExternalLinkState.Ready }
@@ -1400,6 +1421,13 @@ public partial class CommandExecutor
         try
         {
             ThrowIfStartStopped();
+            void RequireManualStartAtWrite()
+            {
+                try { ThrowIfStartStopped(); }
+                catch (OperationCanceledException ex)
+                { throw new BgiNotSentException(BgiNotSentException.LocalRequestRejected, ex.Message); }
+            }
+            Action? wireGuard = _commandManualStartVersion.Value.HasValue ? RequireManualStartAtWrite : null;
             submit = await ext.SubmitTaskStartAsync(groupName, configName, startFromIndex, generation, batchGroupNames,
                 startFromTaskId: startFromTaskId,
                 cancellationToken: cancellationToken,
@@ -1407,7 +1435,8 @@ public partial class CommandExecutor
                 expectedConfigRevision: completionRevision ?? GetStringParam(_requestContext.Value?.Params, "expectedConfigRevision"),
                 bgiEpoch: completionEpoch is not null ? new { processId = completionEpoch.ProcessId,
                     startTicksUtc = completionEpoch.StartTicksUtc } : _requestContext.Value?.Params?.GetValueOrDefault("bgiEpoch"),
-                expiresAtUtc: _requestContext.Value?.ExpiresAtUtc).ConfigureAwait(false);
+                expiresAtUtc: _requestContext.Value?.ExpiresAtUtc, beforeWriteToken: beforeWriteToken,
+                expectedStopVersion: expectedStopVersion, onWriting: wireGuard).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsQueueTransportFault(ex))
         {
@@ -1417,13 +1446,22 @@ public partial class CommandExecutor
             if (failure.Kind == QueueStartEarlyKind.Rejected)
             {
                 ProbeLog($"[CommandExecutor] 队列通道在写入前拒绝 {desc}: {failure.ReasonCode}");
+                if (expectedStopVersion.HasValue && failure.ReasonCode == BgiNotSentException.LocalRequestRejected
+                    && beforeWriteToken?.IsCancellationRequested != true
+                    && !ViewModels.CoordinatedBatchLoop.SameEpoch(completionEpoch, ext.ServerEpoch))
+                    return failure with { ReasonCode = "state_unavailable" };
                 return failure;
             }
             ProbeLog($"[CommandExecutor] 队列提交/等待结果未知，禁止跨通道重发 {desc}: {ex.Message}");
             return failure;
         }
 
-        var classified = ClassifyQueueSubmitEarly(submit, desc, generation, DateTimeOffset.UtcNow);
+        var classified = expectedStopVersion.HasValue && submit.ServerRejectedBeforeAcceptance
+            ? new QueueStartEarly(QueueStartEarlyKind.Rejected, ReasonCode: submit.ErrorCode, Detail: submit.ErrorMessage)
+            : ClassifyQueueSubmitEarly(submit, desc, generation, DateTimeOffset.UtcNow);
+        if (expectedStopVersion.HasValue && classified.Kind is QueueStartEarlyKind.Accepted or QueueStartEarlyKind.AlreadyExecuted
+            && (!Guid.TryParse(classified.TaskHandle, out var handle) || handle == Guid.Empty))
+            classified = new QueueStartEarly(QueueStartEarlyKind.MissingHandle, Detail: submit.Status);
         if (forAdmission)
         {
             classified = PrepareQueueEarlyForAdmission(classified);
@@ -1764,14 +1802,15 @@ public partial class CommandExecutor
             string? groupName, string? configName, int startFromIndex, int generation,
             string? batchGroupNames, string? startFromTaskId, CancellationToken cancellationToken,
             CancellationToken hostLifetimeToken, string? completionRevision = null, BgiEpoch? completionEpoch = null,
-            string? submissionKey = null)
+            string? submissionKey = null, CancellationToken? beforeWriteToken = null, long? expectedStopVersion = null)
     {
         var ext = _externalClientProvider?.Invoke();
         if (ext is null)
             return (ExternalStartExecution.RejectedWith("task_queue_unavailable", evidenceSource: "adapter:queue_precheck"), null);
         var early = await TryStartViaQueueEarlyAsync(ext, groupName, configName, startFromIndex, generation,
             batchGroupNames, startFromTaskId, cancellationToken, hostLifetimeToken, forAdmission: true,
-            completionRevision: completionRevision, completionEpoch: completionEpoch, submissionKey: submissionKey).ConfigureAwait(false);
+            completionRevision: completionRevision, completionEpoch: completionEpoch, submissionKey: submissionKey,
+            beforeWriteToken: beforeWriteToken, expectedStopVersion: expectedStopVersion).ConfigureAwait(false);
         if (early.Kind == QueueStartEarlyKind.ChannelUnavailable)
             return (ExternalStartExecution.RejectedWith("task_queue_unavailable", evidenceSource: "adapter:queue_precheck"), null);
         return MapQueueEarlyToAdmission(early);
@@ -1870,7 +1909,9 @@ public partial class CommandExecutor
             await ipcClient.ConnectAsync(3000);
             var blocked = CheckCrossSessionBlock(ipcClient, $"快捷键「{hotkeyConfigName}」");
             if (blocked != null) return blocked;
-            var payload = System.Text.Json.JsonSerializer.Serialize(new { hotkeyConfigName });
+            var expectedPurchaseJob = hotkeyConfigName == "SuspendHotkey"
+                ? GetStringParam(_requestContext.Value?.Params, "expectedPurchaseJob") : null;
+            var payload = System.Text.Json.JsonSerializer.Serialize(new { hotkeyConfigName, expectedPurchaseJob });
             ThrowIfStartStopped();
             var response = await ipcClient.SendCommandAsync(new IpcRequest { OpCode = "action.execute_hotkey", Payload = payload });
             if (response.Success)
@@ -1904,7 +1945,7 @@ public partial class CommandExecutor
     }
 
     /// <summary>本会话 BGI 进程是否存在：true/false；枚举不完整返回 null（按 BGI 可能在运行处理）。</summary>
-    private bool? ProbeCurrentSessionBgiPresence()
+    internal bool? ProbeCurrentSessionBgiPresence()
     {
         if (TaskStartBgiPresenceProbeOverride is { } probe) return probe();
         if (!BgiProcessMonitor.TryGetCurrentSessionBgiProcessesStrict(out var processes, out _)) return null;
@@ -2031,16 +2072,18 @@ public partial class CommandExecutor
         finally { _suspendGate.Release(); }
     }
 
-    internal async Task<CommandResult> ExecuteSuspendAsync(string description, ExecutionBoundarySnapshot expected, bool retainUntilAcknowledged = false, long? expectedStopVersion = null, string? recoveryStopSignal = null)
+    internal async Task<CommandResult> ExecuteSuspendAsync(string description, ExecutionBoundarySnapshot expected, bool retainUntilAcknowledged = false, long? expectedStopVersion = null, string? recoveryStopSignal = null,
+        Func<string, bool>? beforePurchaseSuspend = null)
     {
         var resetVersion = Volatile.Read(ref _resetVersion);
         if (IsManualResetActive) return ResetInProgress();
         await _suspendGate.WaitAsync();
-        try { return await ExecuteSuspendCoreAsync(description, expected, resetVersion, retainUntilAcknowledged, expectedStopVersion, recoveryStopSignal); }
+        try { return await ExecuteSuspendCoreAsync(description, expected, resetVersion, retainUntilAcknowledged, expectedStopVersion, recoveryStopSignal, beforePurchaseSuspend); }
         finally { _suspendGate.Release(); }
     }
 
-    private async Task<CommandResult> ExecuteSuspendCoreAsync(string hoeingGroupName, ExecutionBoundarySnapshot expected, int resetVersion, bool retainUntilAcknowledged = false, long? expectedStopVersion = null, string? recoveryStopSignal = null)
+    private async Task<CommandResult> ExecuteSuspendCoreAsync(string hoeingGroupName, ExecutionBoundarySnapshot expected, int resetVersion, bool retainUntilAcknowledged = false, long? expectedStopVersion = null, string? recoveryStopSignal = null,
+        Func<string, bool>? beforePurchaseSuspend = null)
     {
         if (WasResetSuperseded(resetVersion)) return ResetSuperseded();
         if (_externalClientProvider?.Invoke() is not { State: BgiExternalLinkState.Ready } capable
@@ -2078,7 +2121,12 @@ public partial class CommandExecutor
                 ticket = _takeoverTicket;
                 if (_externalClientProvider?.Invoke() is { } ext) ext.TakeoverTicket = ticket;
             }
-            if (retainUntilAcknowledged)
+            if (beforePurchaseSuspend != null && !beforePurchaseSuspend(ticket!))
+            {
+                if (createdTicket) ClearTicket(ticket!);
+                return new CommandResult { ErrorCode = "purchase_withdrawn", Message = "团购已让位，本次没有发送挂起请求" };
+            }
+            if (retainUntilAcknowledged && beforePurchaseSuspend == null)
                 CoordinatedTakeoverAllocated?.Invoke(ticket!, new BgiEpoch
                     { ProcessId = expected.ProcessId, StartTicksUtc = expected.StartTicksUtc });
             var suspendFields = new Dictionary<string, object?>
@@ -2190,7 +2238,7 @@ public partial class CommandExecutor
                 return new CommandResult { Status = "success", Message = $"任务已中断", RawData = response.Data };
             }
             if (createdTicket && response.ErrorCode is "not_current" or "execution_identity_unavailable"
-                or "invalid_request" or "capability_required" or "manual_stop_cooldown" or "suspend_busy")
+                or "invalid_request" or "capability_required" or "manual_stop_cooldown" or "manual_stop_version_conflict" or "suspend_busy")
                 ClearTicket(ticket); // BGI在任何接管副作用之前明确拒绝了此新票据。
             if (response.ErrorCode is "stale_epoch" or "stale_ticket") ClearTicket(ticket);
             return new CommandResult { Status = "failed", ErrorCode = response.ErrorCode, Message = $"task.suspend 失败: {response.ErrorMessage}" };
@@ -2255,7 +2303,8 @@ public partial class CommandExecutor
             if (!response.Success)
             {
                 if (completionBatch is not null && !priorSendUnknown && response.ErrorCode is ("task_busy" or "stale_ticket" or "stale_context"
-                    or "manual_stop_fence" or "manual_stop_cooldown" or "plan_resume_identity_mismatch")) completionBatch.PolicySendUnknown = false;
+                    or "manual_stop_fence" or "manual_stop_cooldown" or "manual_stop_version_conflict" or "plan_resume_identity_mismatch"
+                    or "configuration_changed" or "invalid_recovery_snapshot")) completionBatch.PolicySendUnknown = false;
                 if (response.ErrorCode is "stale_ticket" or "stale_context")
                 {
                     var heldEpoch = _takeoverEpoch;
@@ -2299,6 +2348,8 @@ public partial class CommandExecutor
             if (_takeoverTicket != ticket) return;
             _takeoverTicket = null;
             _takeoverEpoch = null;
+            if (_fixedKeyTakeover is { } keyTakeover && keyTakeover.Ticket == ticket)
+                Interlocked.CompareExchange(ref _fixedKeyTakeover, null, keyTakeover);
             if (_retainedSuspendFenceTicket == ticket)
             {
                 _retainedSuspendFenceTicket = null;
@@ -2342,10 +2393,11 @@ public partial class CommandExecutor
         try
         {
             var data = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(response.Data);
+            var hasSlot = data.TryGetProperty("slotOccupied", out var slot)
+                || data.TryGetProperty("executionSlotOccupied", out slot);
             return data.TryGetProperty("takeoverActive", out var lease) && lease.ValueKind == System.Text.Json.JsonValueKind.False
                 && data.TryGetProperty("hasSuspendedTaskContext", out var context) && context.ValueKind == System.Text.Json.JsonValueKind.False
-                && (ownedExecutionExited || data.TryGetProperty("executionSlotOccupied", out var slot)
-                    && slot.ValueKind == System.Text.Json.JsonValueKind.False);
+                && (ownedExecutionExited || hasSlot && slot.ValueKind == System.Text.Json.JsonValueKind.False);
         }
         catch (System.Text.Json.JsonException) { return false; }
     }
@@ -2387,16 +2439,22 @@ public partial class CommandExecutor
             if (root is null || !SameJob(root.Value.JobId?.ToString("N"), execution.JobId)
                 || root.Value.ProcessId != execution.Epoch.ProcessId || root.Value.StartTicksUtc != execution.Epoch.StartTicksUtc
                 || root.Value.StateRevision is not > 0) return false;
-            var payload = System.Text.Json.JsonSerializer.Serialize(new
-            {
-                executionInstanceId = root.Value.InstanceId.ToString("N"), executionStateRevision = root.Value.StateRevision,
-                bgiEpoch = new { processId = execution.Epoch.ProcessId, startTicksUtc = execution.Epoch.StartTicksUtc }
-            });
-            // The exact root and revision are mandatory: never fall back to a global stop.
-            await SendIpcPreferredAsync("task.stop", payload, 3000).ConfigureAwait(false);
-            return await WaitExecutionExitAsync(root.Value, TimeSpan.FromSeconds(12), TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+            return await RequestExecutionRootStopAsync(root.Value, CancellationToken.None).ConfigureAwait(false);
         }
         catch { return false; }
+    }
+
+    private async Task<bool> RequestExecutionRootStopAsync(ExecutionIdentity root, CancellationToken ct)
+    {
+        var payload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            executionInstanceId = root.InstanceId.ToString("N"), executionStateRevision = root.StateRevision,
+            bgiEpoch = new { processId = root.ProcessId, startTicksUtc = root.StartTicksUtc }
+        });
+        ct.ThrowIfCancellationRequested();
+        await SendIpcPreferredAsync("task.stop", payload, 3000).ConfigureAwait(false);
+        return await WaitExecutionExitAsync(root, TimeSpan.FromSeconds(12), TimeSpan.FromMilliseconds(100))
+            .WaitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -2553,8 +2611,8 @@ public partial class CommandExecutor
     /// 不沿用“停止键不杀进程”的普通策略；但仍只操作当前 Windows 会话的 BGI。
     /// </summary>
     public Task<CommandResult> ForceResetAllAsync(Action<string>? log = null,
-        Func<DateTime, CancellationToken, Task>? probeExternalLink = null)
-        => ForceResetExecutionCoreAsync(log, probeExternalLink);
+        Func<DateTime, CancellationToken, Task>? probeExternalLink = null, bool confirmRebuilt = false)
+        => ForceResetExecutionCoreAsync(log, probeExternalLink, confirmRebuilt);
 
     /// <summary>在新的 task.suspend 前对账旧票据，避免 BGI 重启后复用旧 ticket。</summary>
     private async Task ReconcileTakeoverEpochAsync()
@@ -2775,7 +2833,9 @@ public partial class CommandExecutor
             bool? multiplayer = data.TryGetProperty("autoHoeingMultiplayer", out var mode)
                 && mode.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
                     ? mode.GetBoolean() : null;
-            return new ExecutionBoundarySnapshot(true, occupied.GetBoolean(), processId, startTicksUtc, identity, hoeing, multiplayer);
+            var phase = data.TryGetProperty("planCheckpointPhase", out var checkpoint)
+                && checkpoint.ValueKind == System.Text.Json.JsonValueKind.String ? checkpoint.GetString() : null;
+            return new ExecutionBoundarySnapshot(true, occupied.GetBoolean(), processId, startTicksUtc, identity, hoeing, multiplayer, phase);
         }
         catch (System.Text.Json.JsonException) { return default; }
     }
@@ -2812,7 +2872,9 @@ public partial class CommandExecutor
                 && Guid.TryParse(jobEl.GetString(), out var parsedJob)) jobId = parsedJob;
             var revision = data.TryGetProperty("executionStateRevision", out var revisionEl)
                 && revisionEl.ValueKind == System.Text.Json.JsonValueKind.Number && revisionEl.TryGetInt64(out var value) ? value : 0;
-            return new ExecutionIdentity(instanceId, processId, startTicks, runId, jobId, revision);
+            var submissionKey = data.TryGetProperty("executionSubmissionKey", out var key) && key.ValueKind == System.Text.Json.JsonValueKind.String
+                ? key.GetString() : null;
+            return new ExecutionIdentity(instanceId, processId, startTicks, runId, jobId, revision, submissionKey);
         }
         catch (System.Text.Json.JsonException)
         {
@@ -3505,20 +3567,57 @@ public partial class CommandExecutor
 
         // 3. v2 IPC task.start（抢占路径强制 v2，跳过 ext 队列；传输失败不杀进程）
         // [A6] v2 通道无 preempt 字段：本路径前置 suspend+settle 已自行腾空槽位，无需抢占标志
-        var startResult = await StartViaV2IpcNoKillAsync(groupName, configName, startFromIndex, generation, startFromTaskId);
+        if (TakeoverTicketSnapshot is not { } ticket)
+            return new() { ErrorCode = "start_cancelled", Message = "原执行权已撤销，未启动任务" };
+        var keyTakeover = new FixedKeyTakeover(ticket);
+        Volatile.Write(ref _fixedKeyTakeover, keyTakeover);
+        try
+        {
+            var startResult = await StartViaV2IpcNoKillAsync(groupName, configName, startFromIndex, generation,
+                startFromTaskId, keyTakeover);
+            keyTakeover.ReleasePending = startResult.ErrorCode == "result_unknown";
+            if (!keyTakeover.ReleasePending)
+            {
+                var cancelled = keyTakeover.Superseded || startResult.Status == "cancelled";
+                var release = await ApplyPolicyTeardownAsync(policy, desc, cancelled, expectedTicket: ticket);
+                keyTakeover.ReleasePending = release.Status != "success" && (cancelled || keyTakeover.Superseded || policy.Policy == TaskConflictPolicy.Stop);
+            }
+            return startResult;
+        }
+        finally
+        {
+            if (!keyTakeover.ReleasePending || TakeoverTicketSnapshot != ticket)
+                Interlocked.CompareExchange(ref _fixedKeyTakeover, null, keyTakeover);
+        }
+    }
 
-        // 4. 策略收尾（F11 取消永远压过配置策略）
-        if (startResult.ErrorCode == "result_unknown") return startResult;
-        await ApplyPolicyTeardownAsync(policy, desc, startResult.Status == "cancelled");
-
-        return startResult;
+    internal async Task YieldFixedKeyTaskForPurchaseAsync(string ticket, BgiEpoch epoch, CancellationToken ct, bool allowStop = true)
+    {
+        if (Volatile.Read(ref _fixedKeyTakeover) is not { } owner || owner.Ticket != ticket || !allowStop && !owner.ReleasePending) return;
+        var boundary = await CaptureExecutionBoundarySnapshotAsync().ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (!boundary.Known || boundary.ProcessId != epoch.ProcessId || boundary.StartTicksUtc != epoch.StartTicksUtc
+            || !ReferenceEquals(owner, Volatile.Read(ref _fixedKeyTakeover)) || TakeoverTicketSnapshot != ticket) return;
+        if (boundary.Active is { } root)
+        {
+            if (!allowStop || root.StateRevision <= 0 || root.SubmissionKey != owner.SubmissionKey) return;
+            owner.Superseded = true;
+            if (!await RequestExecutionRootStopAsync(root, ct).ConfigureAwait(false)) return;
+        }
+        else if (boundary.SlotOccupied) return;
+        if (owner.ReleasePending && ReferenceEquals(owner, Volatile.Read(ref _fixedKeyTakeover)))
+        {
+            ct.ThrowIfCancellationRequested();
+            await ExecuteResumeAsync(cancel: true, expectedTicket: ticket).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
     /// [任务冲突策略] v2 IPC task.start（无杀进程回退版）：抢占闭环与指定任务启动共用。
     /// 保留 1s×6 task_already_running 无损拒绝重试；业务拒绝/传输异常均直接失败返回，绝不 KillBgi。
     /// </summary>
-    private async Task<CommandResult> StartViaV2IpcNoKillAsync(string? groupName, string? configName, int startFromIndex, int generation, string? startFromTaskId = null)
+    private async Task<CommandResult> StartViaV2IpcNoKillAsync(string? groupName, string? configName, int startFromIndex, int generation,
+        string? startFromTaskId, FixedKeyTakeover keyTakeover)
     {
         var desc = groupName != null ? $"配置组「{groupName}」" : $"一条龙「{configName}」";
         try
@@ -3528,8 +3627,9 @@ public partial class CommandExecutor
             var blocked = CheckCrossSessionBlock(ipcClient, $"task.start {desc}");
             if (blocked != null) return blocked;
             var payload = groupName != null
-                ? System.Text.Json.JsonSerializer.Serialize(BuildStartPayload(groupName, null, startFromIndex, generation))
-                : System.Text.Json.JsonSerializer.Serialize(BuildStartPayload(null, configName, startFromIndex, generation, startFromTaskId: startFromTaskId));
+                ? System.Text.Json.JsonSerializer.Serialize(BuildStartPayload(groupName, null, startFromIndex, generation, keyTakeover: keyTakeover))
+                : System.Text.Json.JsonSerializer.Serialize(BuildStartPayload(null, configName, startFromIndex, generation,
+                    startFromTaskId: startFromTaskId, keyTakeover: keyTakeover));
             ThrowIfStartStopped();
             var response = await ipcClient.SendCommandAsync(new IpcRequest { OpCode = "task.start", Payload = payload }, V2TaskStartCommandTimeout);
             for (var retry = 0; !response.Success && response.ErrorCode == "task_already_running" && retry < 6; retry++)
@@ -3718,9 +3818,10 @@ public partial class CommandExecutor
     internal Task<CommandResult> StartSpecifiedTaskViaAdmissionAsync(TaskConflictPolicySettings policy,
         Func<ExternalStartAdmissionRequest, CancellationToken, Task<ExternalStartAdmissionOutcome>>? admission = null,
         CancellationToken cancellationToken = default, Func<CommandResult, bool, Task>? executionAccepted = null,
-        string? purchaseActionKey = null)
+        WorkflowStopAuthorityRecord? purchaseAuthority = null, bool purchaseWaiting = false)
     {
         ArgumentNullException.ThrowIfNull(policy);
+        var purchaseActionKey = purchaseAuthority == null ? null : "purchase-action/" + purchaseAuthority.IntentId;
         admission ??= _externalStartAdmission;
         if (admission is null)
         {
@@ -3748,7 +3849,17 @@ public partial class CommandExecutor
 
         var workflowId = (isOneDragon ? "onedragon:" : "group:") + name;
         var target = $"指定{(isOneDragon ? "一条龙" : "配置组")}「{name}」";
-        return StartViaAdmissionAsync(admission,
+        string? directoryError = null;
+        async Task<ExternalStartAdmissionOutcome> AdmitPurchaseAsync(ExternalStartAdmissionRequest request, CancellationToken token)
+        {
+            var outcome = await admission(request, token).ConfigureAwait(false);
+            // 仲裁的通用拒绝文案不含配置校验细节。保留原始原因和这次准入身份，便于区分同键的前后两次尝试。
+            return outcome with
+            {
+                Message = $"{directoryError ?? outcome.Message}（准入码={outcome.Code}，请求={outcome.RequestIdentity}，发送序号={outcome.SendSeq}）"
+            };
+        }
+        return StartViaAdmissionAsync(purchaseAuthority == null ? admission : AdmitPurchaseAsync,
             ns: "system",
             workflowId: workflowId,
             trigger: "system:post-hoeing:{requestIdentity}",
@@ -3761,17 +3872,35 @@ public partial class CommandExecutor
                     return (ExternalStartExecution.RejectedWith("start_cancelled", evidenceSource: "adapter:cancelled_before_send"), null);
                 var external = _externalClientProvider?.Invoke();
                 var epoch = external?.ServerEpoch;
+                if (purchaseAuthority != null && WorkflowStopAuthority.Epoch(epoch) != purchaseAuthority.Epoch)
+                    return (ExternalStartExecution.RejectedWith("state_unavailable", evidenceSource: "adapter:purchase_epoch"), null);
                 CompletionStart? start = null;
-                if (policy.SpecifiedStartMode is not (null or "default") || !string.IsNullOrWhiteSpace(policy.SpecifiedConfigRevision))
+                // 只保存名称的旧等待绑定也先核对可执行配置，仍按默认游标启动。入队后才发现失效就不能重发。
+                if (purchaseWaiting && purchaseAuthority != null || policy.SpecifiedStartMode is not (null or "default")
+                    || !string.IsNullOrWhiteSpace(policy.SpecifiedConfigRevision))
                 {
                     if (external is not { State: BgiExternalLinkState.Ready } || epoch is null)
                         return (ExternalStartExecution.RejectedWith("state_unavailable", evidenceSource: "adapter:completion_directory"), null);
-                    try { start = await DescribeCompletionStartAsync(policy, external, epoch, sendToken).ConfigureAwait(false); }
+                    // 等待与个人收尾均按本次执行端目录核对原起点，发送时仍绑定刚确认的修订。
+                    try { start = await DescribeCompletionStartAsync(policy, external, epoch, sendToken,
+                        resolveCurrentStart: true, purchaseAction: purchaseAuthority != null).ConfigureAwait(false); }
                     catch (CompletionStartException ex)
-                    { return (ExternalStartExecution.RejectedWith(ex.Code, evidenceSource: "adapter:completion_directory"), null); }
+                    {
+                        directoryError = ex.Message;
+                        return (ExternalStartExecution.RejectedWith(ex.Code, evidenceSource: "adapter:completion_directory"), null);
+                    }
+                    catch (Exception ex) when (purchaseAuthority != null && IsQueueTransportFault(ex))
+                    {
+                        // 这里只读过目录，尚未调用 task.start。不能把目录超时记成启动结果未知。
+                        directoryError = "读取配置目录失败，未发送启动请求。" + ex.Message;
+                        var code = cancellationToken.IsCancellationRequested || sendToken.IsCancellationRequested
+                            ? "start_cancelled" : "state_unavailable";
+                        return (ExternalStartExecution.RejectedWith(code, evidenceSource: "adapter:completion_directory"), null);
+                    }
                 }
                 if (cancellationToken.IsCancellationRequested || sendToken.IsCancellationRequested)
                     return (ExternalStartExecution.RejectedWith("start_cancelled", evidenceSource: "adapter:cancelled_before_send"), null);
+                using var beforeWrite = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, sendToken);
                 var early = await TryStartViaQueueEarlyForAdmissionAsync(
                     isOneDragon ? null : name,
                     isOneDragon ? name : null,
@@ -3780,7 +3909,8 @@ public partial class CommandExecutor
                     batchGroupNames: null,
                     startFromTaskId: start?.TaskId,
                     CancellationToken.None, // Once sent, retain the early receipt even if this batch is stopped.
-                    hostToken, completionRevision: start?.Revision, completionEpoch: epoch, submissionKey: purchaseActionKey).ConfigureAwait(false)
+                    hostToken, completionRevision: start?.Revision, completionEpoch: epoch, submissionKey: purchaseActionKey,
+                    beforeWriteToken: beforeWrite.Token, expectedStopVersion: purchaseAuthority?.Version).ConfigureAwait(false)
                 ?? (ExternalStartExecution.RejectedWith("numbered_channel_required",
                         evidenceSource: "adapter:queue_required"), null);
                 if (early.Early.Kind == ExternalStartExecutionKind.Accepted && early.Early.JobId is { } job

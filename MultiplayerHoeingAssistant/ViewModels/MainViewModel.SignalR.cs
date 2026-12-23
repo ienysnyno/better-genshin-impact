@@ -89,9 +89,14 @@ public partial class MainViewModel
         }
         _config = config;
         RoomCode = config.EffectiveRoomCode;
+        // Settings may change UID/client/server even when the displayed room
+        // number is unchanged. The old durable request must not follow it.
+        if (_intentLifecycle.ReadOrdinaryPending() is { } oldOrdinary && !OrdinaryTargetMatches(oldOrdinary))
+            _intentLifecycle.WithdrawOrdinaryPending(oldOrdinary);
         if (changed)
         {
             IsConnected = false;
+            MarkPurchaseViewDisconnected();
             Members.Clear();
             ResetRoomMemberRevision();
             MemberOnlineChanged?.Invoke();
@@ -233,15 +238,31 @@ public partial class MainViewModel
                 throw new ControlChannelUnavailableException("控制房间正在恢复，原任务保持原身份");
             var grant = _controlAuthority.Capture(client, batch.ControlContext);
             using var call = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.Revoked);
+            var connection = client.DesktopControlContext;
+            var restart = !terminalReport && !batch.RestoredFromRecovery && !batch.ExplicitStopRequested
+                && !batch.IsCancellationRequested && !batch.LocalCompletionReady && !batch.LocalExecutionReleased
+                && batch.PriorityRecoveryEnabled && index >= 0 && index < batch.Bindings.Count
+                && batch.Bindings[index].Type == "group" && stage is "prepared" or "takeoverConfirmed"
+                ? batch.Restart.BeforeUpdate(batch.Bindings[index].Name, index, attempt, connection, result) : default;
             try
             {
                 var state = await client.UpdateCoordinatedBatchRawAsync(batch.Generation, batch.Token, batch.BatchId,
-                    string.Join(",", batch.Bindings.Select(b => b.Type)), index, attempt, result, call.Token, stage, reason);
+                    string.Join(",", batch.Bindings.Select(b => b.Type)), index, attempt, result, call.Token, stage, reason,
+                    restart.Request, restart.Proof, restart.Evidence);
                 RequireCoordinatedControlContext(batch, ct, terminalReport);
                 _controlAuthority.Verify(grant);
                 if (state.BatchId == batch.BatchId && state.Generation == batch.Generation && state.Protocol == "hoeing.start.v2")
+                {
                     batch.ControlGrant = state.Phase == "running" ? grant : null;
-                return state;
+                    batch.Restart.Accept(state, connection);
+                }
+                return state.RestartProof is null ? state : state with { RestartProof = null };
+            }
+            catch (Services.Gateway.GatewayErrorException ex) when (ex.Code == "batch_restart_waiting"
+                && restart.Proof != null && !batch.IsCancellationRequested)
+            {
+                batch.ControlGrant = null;
+                throw new ControlChannelUnavailableException("等待原队伍确认锄地中断", ex);
             }
             catch (Exception ex) when (!batch.IsCancellationRequested && IsTemporaryControlFailure(ex, client, grant))
             { throw new ControlChannelUnavailableException("控制通道暂不可用，按原批次等待恢复", ex); }
@@ -301,7 +322,9 @@ public partial class MainViewModel
         var client = new SignalRClient();
         client.ControlContext = CurrentControlContext();
         client.CoordinateRoomJoin = CoordinateControlRoomJoinAsync;
-        client.PrepareArtifactsPurchaseOnline = PrepareArtifactsPurchaseOnlineAsync;
+        client.PrepareArtifactsPurchaseOnline = (source, generation, online, ct) => IsPotRoom
+            ? Task.FromResult(!online || source.SupportsPot)
+            : PrepareArtifactsPurchaseOnlineAsync(source, generation, online, ct);
         client.CoordinateBatchUpdate = CoordinateBatchUpdateAsync;
         client.RemainingBatchRecoveryBudget = () =>
         {
@@ -315,10 +338,17 @@ public partial class MainViewModel
             // 旧客户端在刷新/自愈换代后仍可能迟到回调；它无权覆盖新客户端的在线状态。
             if (!ReferenceEquals(_signalRClient, client))
                 return;
-            Application.Current.Dispatcher.Invoke(() => IsConnected = connected);
+            Application.Current.Dispatcher.Invoke(() =>
+            {
+                if (!ReferenceEquals(_signalRClient, client)) return;
+                IsConnected = connected;
+                if (!connected) MarkPurchaseViewDisconnected();
+                else if (IsArtifactsPurchaseRoom) System.Windows.Input.CommandManager.InvalidateRequerySuggested();
+            });
             if (connected)
             {
                 StopSignalRRecovery();
+                ObserveOnlineTask(CacheOrdinaryRoomBindingAsync(client), "记录当前房间实例");
             }
             else
             {
@@ -399,11 +429,16 @@ public partial class MainViewModel
         // Never run callbacks, queries, or disposal while holding the transition gate.
         Application.Current.Dispatcher.Invoke(() =>
         {
+            if (!ReferenceEquals(_signalRClient, client)) return;
+            if (_purchaseView != null) MarkPurchaseViewDisconnected();
             IsConnected = true;
             client.BeginRoomLogs(_config?.BgiPath);
             AddLog(logMessage);
             if (fireRefreshCompleted) RefreshCompleted?.Invoke();
         });
+        // Cache the immutable room registration identity without delaying the
+        // established connection's normal authority replay.
+        ObserveOnlineTask(CacheOrdinaryRoomBindingAsync(client), "记录当前房间实例");
         await client.RestoreCoordinatedAuthorityAsync(ct);
         // 启动定时上报（每10秒）；通常已在 InitializeAsync 启动，此处幂等兜底
         EnsureStatusTimerStarted();
@@ -554,6 +589,7 @@ public partial class MainViewModel
     /// 注意刻意不停 _statusTimer：本地状态采集单机时也必须继续（LatestLocalStatus 是槲寄生条件/电子狗的数据源）。</summary>
     private async Task GoStandaloneAsync(string reason)
     {
+        _intentLifecycle.WithdrawOrdinaryPending();
         InvalidateCoordinatedControlContext();
         StopSignalRRecovery();
         StopAllRoomSpectators();
@@ -561,6 +597,7 @@ public partial class MainViewModel
         _retryTimer = null;
         var old = _signalRClient;
         _signalRClient = null;
+        MarkPurchaseViewDisconnected();
         if (old != null)
         {
             await old.DisposeAsync();

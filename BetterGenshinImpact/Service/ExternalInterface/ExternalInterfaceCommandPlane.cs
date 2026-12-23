@@ -120,37 +120,42 @@ internal static class ExternalInterfaceCommandPlane
             || preempt && string.IsNullOrEmpty(takeoverTicket))
             return Task.FromResult(Execution.ExecutionRequestContract.RejectBeforeAcceptance(request,
                 InstanceIpcEnvelope.Failure(request, "takeover_conflict", "接管票据无效或原流程尚未完成可靠接管")));
-        var submission = new BgiTaskCoordinator.TaskSubmission(
-            generation,
-            groupName,
-            configName,
-            startFromIndex,
-            // [A2.4] Executor 首参 = taskHandle（注册表 jobId 别名），透传执行段供漏斗认领既有 Queued 作业
-            (handle, token) => handler.ExecuteTaskStartCoreAsync(scriptService, groupName, configName, startFromIndex, startFromTaskId, batchGroupNames, generation, handle, preempt,
-                InstanceIpcProtocol.GetStringOrNull(request.Data, "takeoverTicket"), token,
-                workflowRunId: identity?.WorkflowRunId, executionIdentity: identity,
-                executionRequest: request,
-                acceptedStateContinuation: request.Data?["retainUntilAcknowledged"]?.Value<bool>() == true))
-        {
-            Preempt = preempt,
-            TakeoverTicket = takeoverTicket,
-            CoordinatedHoeing = InstanceIpcProtocol.GetStringOrNull(request.Data, "coordinatedHoeing") == "v1",
-            IdempotencyKey = InstanceIpcProtocol.GetStringOrNull(request.Data, "idempotencyKey"),
-            PayloadFingerprint = BetterGenshinImpact.Service.Execution.ExecutionRequestContract.Fingerprint(request),
-            RequestOperation = request.Operation,
-            Identity = identity,
-            RetainUntilAcknowledged = request.Data?["retainUntilAcknowledged"]?.Value<bool>() == true,
-            ExpectedStopVersion = Execution.ExecutionRequestContract.ReadExpectedStopVersion(request.Data),
-        };
-
+        var submission = CreateStartSubmission(request, (handle, token) => handler.ExecuteTaskStartCoreAsync(
+            scriptService, groupName, configName, startFromIndex, startFromTaskId, batchGroupNames, generation, handle,
+            preempt, takeoverTicket, token, workflowRunId: identity?.WorkflowRunId, executionIdentity: identity,
+            executionRequest: request, acceptedStateContinuation: request.Data?["retainUntilAcknowledged"]?.Value<bool>() == true));
         var result = BgiTaskCoordinator.Instance.Submit(submission);
         return Task.FromResult(MapTaskStartQueueResult(request, result, generation));
     }
 
+    // 只接受已经通过启动合同校验的请求。团购不冒用联机锄地身份或其执行证据。
+    internal static BgiTaskCoordinator.TaskSubmission CreateStartSubmission(InstanceIpcEnvelope request,
+        Func<Guid, CancellationToken, Task<bool>> executor)
+        => new(request.Data?["generation"]?.Value<int>() ?? 0,
+            InstanceIpcProtocol.GetStringOrNull(request.Data, "groupName"),
+            InstanceIpcProtocol.GetStringOrNull(request.Data, "configName"),
+            request.Data?["startFromIndex"]?.Value<int>() ?? 0, executor)
+        {
+            Preempt = request.Data?["preempt"]?.Value<bool?>() == true,
+            TakeoverTicket = InstanceIpcProtocol.GetStringOrNull(request.Data, "takeoverTicket"),
+            CoordinatedHoeing = InstanceIpcProtocol.GetStringOrNull(request.Data, "coordinatedHoeing") == "v1",
+            PurchaseAssignment = Execution.PurchaseGroupExecution.Assignment(request.Data),
+            IdempotencyKey = InstanceIpcProtocol.GetStringOrNull(request.Data, "idempotencyKey"),
+            PayloadFingerprint = Execution.ExecutionRequestContract.Fingerprint(request),
+            RequestOperation = request.Operation,
+            Identity = Execution.ExecutionRequestContract.ReadIdentity(request.Data),
+            RetainUntilAcknowledged = request.Data?["retainUntilAcknowledged"]?.Value<bool>() == true,
+            ExpectedStopVersion = Execution.ExecutionRequestContract.ReadExpectedStopVersion(request.Data),
+        };
+
     internal static InstanceIpcEnvelope? ValidateStateContinuationRequest(InstanceIpcEnvelope request)
     {
-        if (request.Operation != ExternalInterfaceOperations.TaskStart
-            || request.Data?["retainUntilAcknowledged"]?.Value<bool>() != true) return null;
+        if (request.Operation != ExternalInterfaceOperations.TaskStart) return null;
+        if (request.Data?["artifactsGroupPurchasing"] is { Type: not JTokenType.Null }
+            && Execution.PurchaseGroupExecution.Assignment(request.Data) == null)
+            return Execution.ExecutionRequestContract.RejectBeforeAcceptance(request,
+                InstanceIpcEnvelope.Failure(request, "invalid_request", "团购需要本轮四人名单、本机 UID 及对应配置组、派工键和停止版本"));
+        if (request.Data?["retainUntilAcknowledged"]?.Value<bool>() != true) return null;
         if (request.Data?["expectedStopVersion"] is not { Type: JTokenType.Integer }
             || request.Data?["bgiEpoch"] is not JObject
             || string.IsNullOrWhiteSpace(InstanceIpcProtocol.GetStringOrNull(request.Data, "idempotencyKey")))
@@ -182,9 +187,16 @@ internal static class ExternalInterfaceCommandPlane
         return response;
     }
 
+    internal static bool IsPurchaseStart(InstanceIpcEnvelope request)
+        => request.Operation == ExternalInterfaceOperations.TaskStart
+            && (request.Data?["artifactsGroupPurchasing"] is JObject
+                || InstanceIpcProtocol.GetStringOrNull(request.Data, "idempotencyKey") is { } key
+                    && BgiTaskCoordinator.IsPurchaseActionWithdrawalKey(key));
+
     internal static InstanceIpcEnvelope MapTaskStartQueueResult(
         InstanceIpcEnvelope request, BgiTaskCoordinator.SubmitResult result, int generation)
-        => result.Status switch
+    {
+        var response = result.Status switch
         {
             BgiTaskCoordinator.SubmitStatus.Queued => InstanceIpcEnvelope.Response(request, new
             {
@@ -204,13 +216,27 @@ internal static class ExternalInterfaceCommandPlane
                 request, "queue_full", $"任务队列已满（容量 {BgiTaskCoordinator.QueueCapacity}），请稍后重试或先取消排队项"),
             BgiTaskCoordinator.SubmitStatus.IdempotencyConflict => InstanceIpcEnvelope.Failure(
                 request, "idempotency_conflict", "同一发送键已绑定不同的任务内容"),
+            BgiTaskCoordinator.SubmitStatus.PurchaseWithdrawn => Execution.ExecutionRequestContract.RejectBeforeAcceptance(request,
+                InstanceIpcEnvelope.Failure(request, "purchase_withdrawn", "这次团购派工已撤回，没有入队")),
             BgiTaskCoordinator.SubmitStatus.InvalidSubmission => InstanceIpcEnvelope.Failure(
                 request, "invalid_request", "带发送键的任务缺少可信请求指纹"),
             // 仅当调用发生在提交之前，Unavailable 才会到达这里；明确零发送拒绝，不回退 v2。
             BgiTaskCoordinator.SubmitStatus.Unavailable => InstanceIpcEnvelope.Failure(
                 request, "queue_unavailable", "任务队列协调器不可用；未切换到 v2 task.start，请恢复连接后重新发起"),
+            BgiTaskCoordinator.SubmitStatus.PurchaseStopped => InstanceIpcEnvelope.Failure(
+                request, "manual_stop_fence", "本次团购提交前已被停止，未入队"),
+            BgiTaskCoordinator.SubmitStatus.StopVersionChanged => InstanceIpcEnvelope.Failure(
+                request, "manual_stop_fence", "原请求停止版本已经变化，未入队"),
+            BgiTaskCoordinator.SubmitStatus.PurchaseTicketLost => InstanceIpcEnvelope.Failure(
+                request, "takeover_conflict", "本轮接管票据已失效，未入队"),
             _ => InstanceIpcEnvelope.Failure(request, "service_unavailable", "任务队列返回了未知状态；未切换到 v2 task.start"),
         };
+        return result.Status == BgiTaskCoordinator.SubmitStatus.StopVersionChanged
+            || IsPurchaseStart(request) && result.Status is BgiTaskCoordinator.SubmitStatus.QueueFull
+                or BgiTaskCoordinator.SubmitStatus.Unavailable or BgiTaskCoordinator.SubmitStatus.PurchaseStopped
+                or BgiTaskCoordinator.SubmitStatus.PurchaseTicketLost
+            ? Execution.ExecutionRequestContract.RejectBeforeAcceptance(request, response) : response;
+    }
 
     /// <summary>
     /// [切片7] ext.task.stop：新增可选参数 clearQueue（ext 通道默认 true——"停止"含"别再继续"语义，
@@ -244,14 +270,16 @@ internal static class ExternalInterfaceCommandPlane
 
     /// <summary>
     /// [切片7] ext.task.cancel {taskHandle}：在队 → 移除+task.queueCancelled；
-    /// 在跑且句柄匹配 → 等价 task.stop（复用 HandleTaskStop 单一事实源）；否则 task_not_found。
+    /// 在跑且句柄匹配 → 撤销该作业；否则 task_not_found。精确句柄取消不写全局人工停止记录。
     /// [R5 A4] 该操作不接受定向停止身份字段：一旦携带就在**任何状态变更之前**拒绝，
     /// 避免"先按句柄取消、再因身份不匹配失败"的混合语义。
     /// </summary>
     private static InstanceIpcEnvelope DispatchTaskCancel(
         InstanceRequestHandler handler,
         InstanceConnection connection,
-        InstanceIpcEnvelope request)
+        InstanceIpcEnvelope request) => DispatchTaskCancel(request, () => BgiTaskCoordinator.Instance);
+
+    internal static InstanceIpcEnvelope DispatchTaskCancel(InstanceIpcEnvelope request, Func<BgiTaskCoordinator> coordinatorFactory)
     {
         if (InstanceRequestHandler.HasDirectionalStopIntent(request))
         {
@@ -260,6 +288,19 @@ internal static class ExternalInterfaceCommandPlane
         }
 
         var handleRaw = request.Data?["taskHandle"]?.ToString();
+        if (request.Data?["withdrawUnacceptedPurchase"] is JValue { Type: JTokenType.String } pending)
+        {
+            var key = pending.Value<string>()!;
+            var roundKey = key.StartsWith("purchase/", StringComparison.Ordinal)
+                && key.EndsWith("/" + Execution.JobRegistry.CurrentEpoch.StartTicksUtc, StringComparison.Ordinal);
+            if (handleRaw != null || request.Data?["bgiEpoch"] is not JObject
+                || !roundKey && !BgiTaskCoordinator.IsPurchaseActionWithdrawalKey(key))
+                return InstanceIpcEnvelope.Failure(request, "invalid_request", "撤回未入队派工需要当前纪元和精确的原团购键");
+            if (Execution.ExecutionRequestContract.Validate(request) is { } invalid) return invalid;
+            return coordinatorFactory().WithdrawUnacceptedPurchase(key)
+                ? InstanceIpcEnvelope.Response(request, new { status = "purchase_withdrawn", purchaseKey = key })
+                : InstanceIpcEnvelope.Failure(request, "purchase_acceptance_pending", "原任务可能已受理，继续核对原作业编号");
+        }
         if (!Guid.TryParse(handleRaw, out var handle))
         {
             return InstanceIpcEnvelope.Failure(request, "invalid_request", "taskHandle 缺失或格式错误");
@@ -273,16 +314,17 @@ internal static class ExternalInterfaceCommandPlane
 
         var ownedOnly = request.Data?["ownedOnly"]?.ToString() == "v1";
         var forTeamRetry = ownedOnly && request.Data?["forTeamRetry"] is JValue { Value: true };
-        return BgiTaskCoordinator.Instance.CancelByHandle(handle, ownedOnly, forTeamRetry) switch
+        // 即使旧调用方未携带 ownedOnly，该操作的目标仍是唯一 taskHandle，不得升级为全局停止。
+        return coordinatorFactory().CancelByHandle(handle, ownedOnly: true, forTeamRetry: forTeamRetry) switch
         {
             BgiTaskCoordinator.CancelOutcome.GameRecoveryPending => InstanceIpcEnvelope.Response(
                 request, new { status = "game_recovery_pending", taskHandle = handleRaw }),
             BgiTaskCoordinator.CancelOutcome.CancelledQueued => InstanceIpcEnvelope.Response(
                 request, new { status = "cancelled", taskHandle = handleRaw, wasQueued = true }),
-            BgiTaskCoordinator.CancelOutcome.StopRequestedRunning when ownedOnly =>
+            BgiTaskCoordinator.CancelOutcome.StopRequestedPurchase =>
                 InstanceIpcEnvelope.Response(request, new { status = "stop_requested", taskHandle = handleRaw }),
             BgiTaskCoordinator.CancelOutcome.StopRequestedRunning =>
-                handler.HandleTaskStop(connection, request),
+                InstanceIpcEnvelope.Response(request, new { status = ownedOnly ? "stop_requested" : "stopped", taskHandle = handleRaw, exitConfirmed = false }),
             _ => InstanceIpcEnvelope.Failure(
                 request, "task_not_found", $"任务句柄不存在或已结束: {handleRaw}"),
         };

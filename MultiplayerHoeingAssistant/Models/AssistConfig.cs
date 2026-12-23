@@ -150,6 +150,14 @@ public class AssistConfig : IJsonOnDeserialized
     [JsonPropertyName("bgiUpdateSourceId")]
     public string? BgiUpdateSourceId { get; set; }
 
+    /// <summary>允许房间 PC 通过此执行端下载或更新 BGI。兼容未提供此字段的旧配置。</summary>
+    [JsonPropertyName("allowRoomBgiUpdates")]
+    public bool AllowRoomBgiUpdates { get; set; } = true;
+
+    /// <summary>按服务器、房间和发起人记住批量更新中取消勾选的成员 UID。</summary>
+    [JsonPropertyName("bgiUpdateUncheckedMembers")]
+    public Dictionary<string, HashSet<string>> BgiUpdateUncheckedMembers { get; set; } = [];
+
     [JsonPropertyName("bgiCustomUpdateSources")]
     public List<BgiCustomUpdateSource> BgiCustomUpdateSources { get; set; } = [];
 
@@ -232,6 +240,12 @@ public class AssistConfig : IJsonOnDeserialized
     /// <summary>③ 守护 BGI：助手运行时，BGI 异常退出则自动重启 BGI</summary>
     [JsonPropertyName("guardBgi")]
     public bool GuardBgi { get; set; } = false;
+
+    [JsonPropertyName("firstPage")]
+    public AssistantFirstPage FirstPage { get; set; }
+
+    [JsonPropertyName("quickStart")]
+    public QuickStartSettings QuickStart { get; set; } = new();
 
     [JsonPropertyName("checkBgiUpdatesOnStartup")]
     public bool CheckBgiUpdatesOnStartup { get; set; }

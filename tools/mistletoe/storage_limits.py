@@ -25,29 +25,35 @@ def regular_tree(root):
     """Never traverse a reparse point, including a replaced ancestor."""
     root = Path(root).absolute()
     for p in [root, *root.parents]:
-        if p.exists() or p.is_symlink():
+        try:
             s = p.lstat()
-            require(not stat.S_ISLNK(s.st_mode) and not getattr(s, 'st_file_attributes', 0)&1024,
-                    'storage link/reparse forbidden: '+str(p))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0)&1024:
+            raise Blocked('storage link/reparse forbidden: '+str(p))
     return root
 
-def files_under(root, *, volatile=False):
+def files_under(root, *, volatile=False, _paths=True, _directory_ids=None):
     root = regular_tree(root)
     if not root.exists(): return
-    stack = [root]
+    # Bulk accounting needs file identities, not a Path object for every entry.
+    stack = [root if _paths else str(root)]
     while stack:
         p = stack.pop()
-        try: s = p.lstat()
+        try: s = p.lstat() if _paths else os.lstat(p)
         except FileNotFoundError:
             # Running compilers can unlink temporary files after enumeration.
             # Only live measurement may skip paths that no longer occupy space.
             if volatile: continue
             raise
-        require(not stat.S_ISLNK(s.st_mode) and not getattr(s,'st_file_attributes',0)&1024,
-                'storage link/reparse forbidden: '+str(p))
+        if stat.S_ISLNK(s.st_mode) or getattr(s,'st_file_attributes',0)&1024:
+            raise Blocked('storage link/reparse forbidden: '+str(p))
         if stat.S_ISDIR(s.st_mode):
+            if _directory_ids is not None:
+                _directory_ids.append(s.st_ino)
             try:
-                with os.scandir(p) as entries: stack.extend(Path(e.path) for e in entries)
+                with os.scandir(p) as entries:
+                    stack.extend(Path(e.path) if _paths else e.path for e in entries)
             except FileNotFoundError:
                 if volatile: continue
                 raise
@@ -55,15 +61,50 @@ def files_under(root, *, volatile=False):
             require(stat.S_ISREG(s.st_mode), 'irregular storage object')
             yield p, s
 
+def _bulk_size(roots):
+    # Windows DirEntry.stat() does not supply reliable volume/file IDs. Overlap
+    # lstat calls instead, sharing one deduplication set across all workers.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+    from itertools import islice
+    seen = set()
+    lock = Lock()
+
+    def measure(root):
+        total = 0
+        entries = ((s.st_dev, s.st_ino, s.st_size) for _, s in files_under(root, _paths=False))
+        while batch := list(islice(entries, 1024)):
+            with lock:
+                for dev, ino, length in batch:
+                    key = (dev, ino)
+                    if key not in seen:
+                        seen.add(key)
+                        total += length
+        return total
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return sum(pool.map(measure, roots))
+
+
+def covering_roots(roots):
+    # files_under validates each walked root immediately before enumeration.
+    # Still check covered paths (including differently cased aliases) explicitly.
+    paths = {str(p): p for p in (Path(root).absolute() for root in roots)}
+    unique = set(paths.values())
+    covering = set()
+    for root in paths.values():
+        if root in covering or not unique.isdisjoint(root.parents):
+            regular_tree(root)
+        else:
+            covering.add(root)
+    return covering
+
+
 def size(roots, *, volatile=False):
+    covering = covering_roots(roots)
+    if os.name == 'nt' and not volatile and len(covering) >= 32:
+        return _bulk_size(covering)
     seen = set(); total = 0
-    # Historical sessions frequently register the same output or its children.
-    # Validate every requested path, but walk each subtree only once.
-    unique = sorted({regular_tree(root) for root in roots}, key=lambda p: len(p.parts))
-    covering = []
-    for root in unique:
-        if not any(root.is_relative_to(parent) for parent in covering):
-            covering.append(root)
     for root in covering:
         for _, s in files_under(root,volatile=volatile):
             key = (s.st_dev,s.st_ino)
@@ -190,7 +231,7 @@ def write_reservation(control,entry,*,replace=False):
 def recover_terminal(root,control,ledger):
     import storage_reclaim
     storage_reclaim.recover_outputs(root,control,ledger)
-    storage_reclaim.pending(root,control)
+    storage_reclaim.pending(root,control,ledger)
     storage_reclaim.recover_nuget_caches(root,control,ledger)
     storage_reclaim.recover_release_builds(root,control,ledger)
 
@@ -356,6 +397,9 @@ class Session:
         require(not p.exists(), 'temporary build output already exists')
         self.track(p)
         self.entry.setdefault('temporary_outputs', []).append(str(p))
+        if self.entry.get('isolated'):
+            # Only new, exclusively owned outputs opt in. Never infer this from an old path.
+            self.entry['temporary_msbuild'] = True
         self.save()
         p.mkdir(parents=True, exist_ok=False)
         return p
@@ -415,6 +459,13 @@ class Session:
             finally:
                 ACTIVE.reset(self.token); self.lock.__exit__(kind,error,tb)
 
+class ReservationBusy(Blocked):
+    """The request fits without concurrent reservations. Not a command failure."""
+    def __init__(self, message, max_reserved):
+        super().__init__(message)
+        self.max_reserved = max_reserved
+
+
 class IsolatedSession(Session):
     """Concurrent validation: only the fresh nonce directory is writable.
 
@@ -431,11 +482,15 @@ class IsolatedSession(Session):
         others=[e for e in ledger['entries'] if e['id']!=self.id]
         retained=size([p for e in others if e['state'] not in {'reserved','unknown'} for p in e['roots']])
         reserved=sum(e['reserved_bytes'] for e in active_entries({'entries':others}))
-        require(retained+reserved+required<=self.policy['retained_bytes'],
-                'storage retained+reserved budget exceeded: '
-                f'retained={retained} bytes, active_reserved={reserved} bytes, requested={required} bytes, '
-                f'limit={self.policy["retained_bytes"]} bytes')
-        return self.policy['retained_bytes']-retained-reserved
+        available = self.policy['retained_bytes'] - retained
+        if required + reserved > available:
+            message = ('storage retained+reserved budget exceeded: '
+                       f'retained={retained} bytes, active_reserved={reserved} bytes, requested={required} bytes, '
+                       f'limit={self.policy["retained_bytes"]} bytes')
+            if required <= available:
+                raise ReservationBusy(message, available - required)
+            raise Blocked(message)
+        return available - reserved
 
     def _disk(self,ledger,required,measured):
         # Charge other writers' complete reservations conservatively: their
@@ -547,18 +602,20 @@ class IsolatedSession(Session):
             terminal=not self.process_unknown and not storage_reclaim.unresolved_recovery(self.entry)
             self.entry['state']=('failed' if kind or failure else 'retained') if terminal else 'unknown'
             if failure: self.entry['failure']=str(failure)
-            self.entry['actual_retained_bytes']=size(self.roots)
             # Keep the reservation live until cleanup finishes; no expensive
             # hashing or binary unlinks under the global ledger lock.
             if terminal and self.entry.get('temporary_outputs'):
                 try:
                     plan=storage_reclaim.prepare(self.root,self.control,self.entry['temporary_outputs'],
                         'finished isolated validation '+self.id,owner=self.id)
-                    storage_reclaim.apply(self.control,plan,owner=self.id)
+                    # Retry the frozen file identities, not a new scan of a changed directory.
                     self.entry['reclamation_id']=plan['id']
+                    storage_reclaim.apply(self.control,plan,owner=self.id)
                     self.entry['released_unique_bytes']=plan['released_unique_bytes']
                 except (OSError,Blocked) as ex:
                     self.entry['cleanup_pending_reason']=str(ex)
+            # The ledger reports what remains, not the build's pre-cleanup peak.
+            self.entry['actual_retained_bytes']=size(self.roots)
             self.save()
             if failure: raise failure
         finally:
@@ -662,16 +719,26 @@ if __name__=='__main__':
     commands.add_argument('--reclaim-output', action='append')
     commands.add_argument('--reclaim-pending', action='store_true')
     commands.add_argument('--status', action='store_true')
+    p.add_argument('--full', action='store_true', help='with --status, scan all files without using the status index')
     p.add_argument('--reason', default='')
     a=p.parse_args()
+    if a.full and not a.status:
+        p.error('--full requires --status')
     if a.status:
         guard=Session(a.root,'status')
         ledger_path=guard.control/'ledger.json'
         entries=load(ledger_path)['entries'] if ledger_path.exists() else []
         active=active_entries({'entries':entries})
-        retained=size([p for e in entries if e not in active for p in e['roots']])
+        roots=[p for e in entries if e not in active for p in e['roots']]
+        if a.full or os.name != 'nt' or not roots:
+            retained, measurement = size(roots), {'mode':'full'}
+        else:
+            # Only this diagnostic entry can reuse a prior inventory. Quota checks
+            # and reclamation always call size() against live files.
+            from storage_status import measure
+            retained, measurement = measure(guard, roots, can_publish=not active)
         reserved=sum(e['reserved_bytes'] for e in active)
-        print(json.dumps(dict(policy=guard.policy, retained_bytes=retained,
+        print(json.dumps(dict(policy=guard.policy, retained_bytes=retained, measurement=measurement,
             active_reserved_bytes=reserved,
             active_reservations=[dict(id=e['id'],state=e['state'],owner_pid=e.get('owner_pid'),
                                    reserved_bytes=e['reserved_bytes'],namespace=e.get('namespace')) for e in active],
@@ -695,7 +762,7 @@ if __name__=='__main__':
                 baseline=size(roots)
                 previous=encode(ledger)
                 storage_reclaim.recover_outputs(root,control,ledger)
-                storage_reclaim.pending(root,control)
+                storage_reclaim.pending(root,control,ledger)
                 storage_reclaim.recover_nuget_caches(root,control,ledger)
                 storage_reclaim.recover_release_builds(root,control,ledger)
                 if encode(ledger)!=previous:

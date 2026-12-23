@@ -27,8 +27,11 @@ internal sealed class PickupWaypointProgress : IDisposable
     private bool _baselineLogged;
     private bool _baselineReady;
     private bool _monitoringEmpty;
-    private bool _uncertain;
+    private string? _emptyCheckIssue;
+    private bool _awaitingClearList;
+    private bool _sawUncertainRow;
     private long _lastValidSample;
+    private const int MaxSampleAgeMs = 350;
 
     // 观察用的达标令牌只用于结束额外等待，不传给移动或动作。
     internal void BeginEmptyCheck()
@@ -37,20 +40,41 @@ internal sealed class PickupWaypointProgress : IDisposable
         {
             if (_monitoringEmpty) return;
             _monitoringEmpty = true;
-            _uncertain = !ActivateCounting() || !_baselineReady || !HasRecentSample() || _tracker.HasPendingRows;
+            _sawUncertainRow = _tracker.HasPendingRows;
+            if (!ActivateCounting() || !_baselineReady || !HasRecentSample() || _sawUncertainRow)
+                _emptyCheckIssue = "靠近时获得列表未稳定";
+        }
+    }
+
+    // 靠近、等队友期间已确认的获得始终保留。仅首次施放前允许用稳定空列表重建基线，
+    // 施放后的断帧不能借补捡动作重新起算。
+    internal void ConfirmCollectionBaseline()
+    {
+        lock (Gate)
+        {
+            if (!_monitoringEmpty || !_counting || _count > 0) return;
+            if (!HasRecentSample())
+                _emptyCheckIssue = "施放前缺少近期画面";
+            else if (!_sawUncertainRow && _tracker.HasStableEmptyList)
+                _emptyCheckIssue = null;
         }
     }
 
     private bool HasRecentSample() => _lastValidSample != 0
-        && Stopwatch.GetElapsedTime(_lastValidSample).TotalMilliseconds <= 350;
+        && Stopwatch.GetElapsedTime(_lastValidSample).TotalMilliseconds <= MaxSampleAgeMs;
 
-    internal bool? AcquisitionResult()
+    internal bool? AcquisitionResult() => AcquisitionResult(out _);
+
+    internal bool? AcquisitionResult(out string? reason)
     {
         lock (Gate)
         {
+            reason = null;
             if (_count > 0) return true;
-            if (!_monitoringEmpty || _uncertain || !HasRecentSample() || _tracker.HasPendingRows) return null;
-            return false;
+            reason = !_monitoringEmpty ? "未开始观察" : _emptyCheckIssue
+                ?? (!HasRecentSample() ? "收尾时缺少近期画面" : _tracker.HasPendingRows || _awaitingClearList
+                    ? "收尾时获得列表未稳定" : null);
+            return reason == null ? false : null;
         }
     }
     private bool _departing;
@@ -207,19 +231,14 @@ internal sealed class PickupWaypointProgress : IDisposable
 
     internal void AcceptSample(
         (PickupRowObservation Observation, PickupObtainedRowDetectionStats Detection)? sample,
-        ImageRegion gameView, bool interrupted, long frameTime, double interval)
+        ImageRegion gameView, string? interruptionReason, long frameTime, double interval)
     {
         try
         {
-            if (interrupted)
-                Observe(PickupRowObservation.Interrupted);
+            if (interruptionReason != null)
+                Observe(PickupRowObservation.Interrupted, frameTime: frameTime, interruptionReason: interruptionReason);
             else if (sample is { } rawFrame)
-            {
-                if (Bv.IsInMainUi(gameView))
-                    ObserveFrame(rawFrame.Observation, rawFrame.Detection, frameTime, interval);
-                else
-                    Observe(PickupRowObservation.Interrupted);
-            }
+                ObserveFrame(rawFrame.Observation, rawFrame.Detection, frameTime, interval, Bv.IsInMainUi(gameView));
         }
         catch (Exception ex)
         {
@@ -228,7 +247,7 @@ internal sealed class PickupWaypointProgress : IDisposable
     }
 
     internal void ObserveFrame(PickupRowObservation observation, PickupObtainedRowDetectionStats detection,
-        long frameTime, double interval)
+        long frameTime, double interval, bool mainUiRecognized = true)
     {
         if (!ReferenceEquals(Capture(), this))
             return;
@@ -237,9 +256,9 @@ internal sealed class PickupWaypointProgress : IDisposable
         {
             // 截图或窗口长时间中断后先重新建立基线，期间出现的行不猜测归属。
             if (_lastFrameTime != 0 && Stopwatch.GetElapsedTime(_lastFrameTime, frameTime).TotalMilliseconds > Math.Max(300, interval * 3))
-                Observe(PickupRowObservation.Interrupted);
+                Observe(PickupRowObservation.Interrupted, frameTime: frameTime, interruptionReason: "新截图间隔过长");
             _lastFrameTime = frameTime;
-            Observe(observation, detection, frameTime);
+            Observe(observation, detection, frameTime, mainUiRecognized: mainUiRecognized);
         }
         catch (Exception ex)
         {
@@ -249,7 +268,7 @@ internal sealed class PickupWaypointProgress : IDisposable
 
     internal void ReportFrameError(Exception ex)
     {
-        Observe(PickupRowObservation.Interrupted);
+        Observe(PickupRowObservation.Interrupted, interruptionReason: $"画面识别异常（{ex.GetType().Name}）");
         if (!_frameErrorReported)
         {
             _frameErrorReported = true;
@@ -258,7 +277,7 @@ internal sealed class PickupWaypointProgress : IDisposable
     }
 
     internal void Observe(PickupRowObservation observation, PickupObtainedRowDetectionStats detection = default,
-        long frameTime = 0)
+        long frameTime = 0, bool mainUiRecognized = true, string? interruptionReason = null)
     {
         PickupRowUpdate update;
         bool establishedBaseline;
@@ -266,18 +285,46 @@ internal sealed class PickupWaypointProgress : IDisposable
         int count;
         lock (Gate)
         {
+            if (!mainUiRecognized)
+            {
+                // 没识别出主界面时，仅允许空采观察等待恢复。新截图没有候选物品行，
+                // 也必须等前后的可信画面共同确认空列表。
+                observation = _monitoringEmpty && observation is { IsAvailable: true, Rows.Count: 0 }
+                    ? default : PickupRowObservation.Interrupted;
+                interruptionReason = "未识别游戏主界面且无法确认拾取区域为空";
+            }
+
             if (!ReferenceEquals(_active, this) || _count >= _target || _routeToken.IsCancellationRequested
                 || (_counting && frameTime != 0 && _countingStartedAt != 0 && frameTime < _countingStartedAt)
                 || (_departing && !observation.InterruptsContinuity
                     && (!HasDeparturePosition() || (frameTime != 0 && frameTime < _firstDeparturePositionAt))))
                 return;
 
+            var sampleTime = frameTime == 0 ? Stopwatch.GetTimestamp() : frameTime;
+            var available = observation.IsAvailable && !observation.InterruptsContinuity;
+            if (_monitoringEmpty)
+            {
+                if (observation.InterruptsContinuity)
+                    _emptyCheckIssue ??= interruptionReason ?? "采集画面中断";
+                else if (_lastValidSample != 0 && Stopwatch.GetElapsedTime(_lastValidSample, sampleTime).TotalMilliseconds > MaxSampleAgeMs)
+                    _emptyCheckIssue ??= !mainUiRecognized ? "游戏主界面持续未识别" : "获得列表连续不可用";
+                if (!available)
+                {
+                    _sawUncertainRow |= _tracker.HasPendingRows;
+                    if (!_awaitingClearList && !_tracker.HasStableEmptyList)
+                        _emptyCheckIssue ??= "列表变化时画面不清晰";
+                    _awaitingClearList = true;
+                }
+                else if (observation.Rows is { Count: > 0 } && (_emptyCheckIssue != null || _awaitingClearList))
+                {
+                    _sawUncertainRow = true;
+                    _emptyCheckIssue ??= "画面恢复时有候选物品行";
+                }
+            }
             update = _tracker.Observe(observation);
             _baselineReady = update.BaselineReady;
-            if (observation.IsAvailable && !observation.InterruptsContinuity)
-                _lastValidSample = frameTime == 0 ? Stopwatch.GetTimestamp() : frameTime;
-            else if (_monitoringEmpty)
-                _uncertain = true;
+            if (available) _lastValidSample = sampleTime;
+            if (_tracker.HasStableEmptyList) _awaitingClearList = false;
             establishedBaseline = update.BaselineReady && !_baselineLogged;
             _baselineLogged |= establishedBaseline;
             if (_counting && update.AddedRows > 0)

@@ -98,6 +98,40 @@ public class BgiTaskCoordinatorTests
         public void Dispose() => Coordinator.Dispose();
     }
 
+    [Fact]
+    public void WithdrawingAFormerlyUnacceptedPurchaseCannotCancelAnotherAttemptOrAllowALateFrame()
+    {
+        using var h = new Harness(slotFree: false);
+        const string old = "purchase/round/member/old/100";
+        const string next = "purchase/round/member/new/100";
+        static BgiTaskCoordinator.TaskSubmission Submit(string key) => new(0, "团购", null, 0,
+            (_, _) => Task.FromResult(false)) { IdempotencyKey = key, PayloadFingerprint = key, RetainUntilAcknowledged = true };
+        Assert.True(h.Coordinator.WithdrawUnacceptedPurchase(old));
+        Assert.True(h.Coordinator.WithdrawUnacceptedPurchase(old));
+        Assert.Equal(BgiTaskCoordinator.SubmitStatus.PurchaseWithdrawn, h.Coordinator.Submit(Submit(old)).Status);
+        var receipt = h.Coordinator.Submit(Submit(next));
+        Assert.Equal(BgiTaskCoordinator.SubmitStatus.Queued, receipt.Status);
+        Assert.False(h.Coordinator.WithdrawUnacceptedPurchase(next));
+        Assert.Equal(receipt.TaskHandle, h.Coordinator.QueryItemStatus(next).TaskHandle);
+    }
+
+    [Theory]
+    [InlineData("purchase-action/")]
+    [InlineData("room-orchestration/room-orch-purchase-")]
+    public void WithdrawBeforeAdmissionSealsOnlyTheOriginalWaitingOrSuccessorKey(string prefix)
+    {
+        using var h = new Harness(slotFree: false);
+        var old = prefix + Guid.NewGuid().ToString("N");
+        var latest = prefix + Guid.NewGuid().ToString("N");
+        static BgiTaskCoordinator.TaskSubmission TaskFor(string key) => new(0, "团购后继", null, 0,
+            (_, _) => Task.FromResult(false)) { IdempotencyKey = key, PayloadFingerprint = key };
+        Assert.False(h.Coordinator.WithdrawUnacceptedPurchase("room-orchestration/" + Guid.NewGuid().ToString("N")));
+        Assert.True(h.Coordinator.WithdrawUnacceptedPurchase(old));
+        Assert.Equal(BgiTaskCoordinator.SubmitStatus.PurchaseWithdrawn, h.Coordinator.Submit(TaskFor(old)).Status);
+        Assert.Equal(BgiTaskCoordinator.SubmitStatus.Queued, h.Coordinator.Submit(TaskFor(latest)).Status);
+        Assert.False(h.Coordinator.WithdrawUnacceptedPurchase(latest));
+    }
+
     [Theory]
     [InlineData(BetterGenshinImpact.Service.Execution.JobKind.Group)]
     [InlineData(BetterGenshinImpact.Service.Execution.JobKind.Prerequisite)]

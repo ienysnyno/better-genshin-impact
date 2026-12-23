@@ -80,6 +80,11 @@ internal static class LocalBrowserHeaderLayout
             AssertRoomBookSelection(window, currentRoom, targetRoom);
             return 0;
         }
+        if (args is ["--selected-purchase-room"])
+        {
+            AssertSelectedPurchaseRoom(window);
+            return 0;
+        }
         if (args is ["--room-profiles-layout"])
         {
             AssertRoomProfilesEditor(application, vm, currentRoom, targetRoom);
@@ -602,7 +607,7 @@ internal static class LocalBrowserHeaderLayout
             ServerUrl = server, Password = "fixture-c", TeamUids = uids };
         var late = new TaskCompletionSource<OwnedAssistantRoom>();
         var retry = false;
-        var settings = new Mistletoe.Shared.PurchaseRoomSettings(uids.Skip(4).ToList(), 31, 62, 93, 124);
+        var settings = new Mistletoe.Shared.PurchaseRoomSettings(uids.Skip(4).ToList(), 31, 62, 93, 124, ShortRouteMode: false);
         var roster = uids.Select((id, i) => new OwnedAssistantRoomMember(id, $"队友 {i + 1}")).ToArray();
         var launch = new Mistletoe.Shared.HolderLaunchSettings(false, []);
         var calls = new List<string>();
@@ -644,7 +649,8 @@ internal static class LocalBrowserHeaderLayout
             Layout();
             if (!a.IsActiveRoom || b.IsActiveRoom || !tab.IsVisible || wait.IsReadOnly || wait.Text != "31"
                 || Get<TextBox>("PurchaseFinalWait").Text != "62" || Get<TextBox>("PurchaseHolderWait").Text != "93"
-                || Get<TextBox>("PurchaseGatheringWait").Text != "124" || Get<ComboBox>("PurchaseHolder1").SelectedItem as string != uids[4])
+                || Get<TextBox>("PurchaseGatheringWait").Text != "124" || !Get<WrapPanel>("PurchasePool").Children.OfType<CheckBox>()
+                    .Where(box => box.IsChecked == true).Select(box => (string)box.Content).SequenceEqual(settings.HolderUids))
                 throw new InvalidOperationException("未切入的自动团购档案必须读取自己的占位及四项等待时间");
             var card = (HolderLaunchCard)Get<ContentControl>("HolderLaunchHost").Content;
             var launchTab = Get<TabItem>("HolderLaunchTab");
@@ -653,6 +659,10 @@ internal static class LocalBrowserHeaderLayout
             var panel = Get<Border>("PurchaseSettingsPanel");
             if (!panel.IsVisible || !launchTab.IsVisible || card.IsVisible || launchHint.IsVisible || calls.Count != 0)
                 throw new InvalidOperationException("团购共享应只显示占位和等待设置，小号管理独立显示并按需读取");
+            var shortRoutes = Get<CheckBox>("SharedShortRoutes");
+            if (!shortRoutes.IsEnabled || shortRoutes.IsChecked != false)
+                throw new InvalidOperationException("未安装本机团购包也应能编辑房间短线开关");
+            shortRoutes.IsChecked = true;
             CaptureRoomPanel(dialog, "room-selected-purchase.png", 1);
             wait.Text = "47";
             late.SetResult(new OwnedAssistantRoom(c.RoomCode, false, RoomType: "hoeing", SupportsPurchaseSettings: true));
@@ -746,7 +756,7 @@ internal static class LocalBrowserHeaderLayout
                 throw new InvalidOperationException("在启动设置页保存档案时，应返回有错误的等待时间且不提交");
             wait.Text = "47";
             Get<Button>("SaveProfileButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (draft?.PurchaseSettings?.MainOnlineWaitSeconds != 47 || !RoomServerAddress.Same(draft.MemberPurchaseServer!, server)
+            if (draft?.PurchaseSettings?.MainOnlineWaitSeconds != 47 || draft.PurchaseSettings.ShortRouteMode != true || !RoomServerAddress.Same(draft.MemberPurchaseServer!, server)
                 || !a.IsActiveRoom || b.IsActiveRoom || a.ArtifactsPurchaseSettings != null)
                 throw new InvalidOperationException("团购设置保存未锁定 B 房或修改了 A 房");
             Get<PasswordBox>("RoomPasswordBox").Password = "changed";
